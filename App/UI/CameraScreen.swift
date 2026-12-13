@@ -523,6 +523,12 @@ private struct OutputSettings: View {
                     }
                     Section {
                         Text("Os perfis dependem das câmaras e da pressão do sistema. Em caso de sobrecarga, a gravação continua noutro par de ficheiros, com uma pausa possível.")
+                        if !draft.log && draft.quality != .eco && !model.state.capabilities.unstableProfiles.isEmpty {
+                            Text("A medição deste iPhone detetou perdas contínuas. Perfis retirados em Normal e Alta")
+                            ForEach(model.state.capabilities.unstableProfiles, id: \.self) { name in
+                                Text(name).font(.footnote).foregroundStyle(Palette.gold)
+                            }
+                        }
                         if draft.horizontal.resolution == .uhd && draft.vertical.resolution == .uhd {
                             Text("Duas saídas 4K exigem mais do iPhone. Experimenta 4K + 1080p para 50 ou 60 FPS.")
                                 .foregroundStyle(Palette.gold)

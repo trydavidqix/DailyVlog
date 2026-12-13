@@ -29,13 +29,14 @@ final class MovieChannel: RecordingSink {
     private let writer: AVAssetWriter
     private let video: AVAssetWriterInput
     private let audio: AVAssetWriterInput
-    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    let encoder: RealtimeEncoder?
     private(set) var videoCount = 0
     private(set) var audioCount = 0
     private var closing = false
 
     static func codec(_ profile: CaptureProfile, side: VideoSide) -> AVVideoCodecType {
-        profile.log || profile[side].resolution == .uhd ? .hevc : .h264
+        profile.log || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
     }
 
     static func settings(_ profile: CaptureProfile, side: VideoSide) -> [String: Any] {
@@ -77,40 +78,23 @@ final class MovieChannel: RecordingSink {
         return true
         #else
         guard #available(iOS 17.4, *) else { return !profile.log && !profile.isUHD }
-        var opened = [VTCompressionSession]()
-        defer { opened.forEach { VTCompressionSessionInvalidate($0) } }
-        for side in VideoSide.allCases {
-            let size = side.size(for: profile)
-            let type = codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-            var candidate: VTCompressionSession?
-            let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
-            let input = [kCVPixelBufferPixelFormatTypeKey as String: pixelType(for: profile)]
-            let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault,
-                width: Int32(size.width), height: Int32(size.height), codecType: type,
-                encoderSpecification: spec as CFDictionary, imageBufferAttributes: input as CFDictionary,
-                compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &candidate)
-            guard status == noErr, let session = candidate else { return false }
-            opened.append(session)
-            var settings: [String: Any] = [
-                kVTCompressionPropertyKey_RealTime as String: true,
-                kVTCompressionPropertyKey_ExpectedFrameRate as String: profile[side].fps,
-                kVTCompressionPropertyKey_AverageBitRate as String: profile[side].bitRate(profile.quality),
-                kVTCompressionPropertyKey_AllowFrameReordering as String: false
-            ]
-            if profile.log { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
-            guard VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary) == noErr,
-                  VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return false }
-        }
-        return true
+        do {
+            let pair = try VideoSide.allCases.map {
+                try RealtimeEncoder(profile, side: $0, direct: RealtimeEncoder.preferred(profile))
+            }
+            return withExtendedLifetime(pair) { pair.count == 2 }
+        } catch { return false }
         #endif
     }
 
-    init(url: URL, side: VideoSide, profile: CaptureProfile, microphone: MicrophoneFormat, planar: Bool = false) throws {
+    init(url: URL, side: VideoSide, profile: CaptureProfile, microphone: MicrophoneFormat,
+         planar: Bool = false, compressed: Bool = false) throws {
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw RecordingError.storage("O ficheiro de destino já existe.")
         }
         self.url = url
         self.side = side
+        encoder = compressed ? try RealtimeEncoder(profile, side: side, direct: true) : nil
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         self.writer = writer
         let output = Self.settings(profile, side: side)
@@ -121,12 +105,13 @@ final class MovieChannel: RecordingSink {
         guard writer.canApply(outputSettings: audioOutput, forMediaType: .audio) else {
             throw RecordingError.audio("O formato de som não é compatível com AAC.")
         }
-        video = AVAssetWriterInput(mediaType: .video, outputSettings: output)
+        // QuickTime accepts compressed video samples without a second encode.
+        video = AVAssetWriterInput(mediaType: .video, outputSettings: compressed ? nil : output)
         video.expectsMediaDataInRealTime = true
         // Exact size on both axes, including 1080. No automatic 16-pixel rounding.
         video.mediaTimeScale = 60_000
         let size = side.size(for: profile)
-        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video,
+        adaptor = compressed ? nil : AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: planar ? Self.pixelType(for: profile) : kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey as String: Int(size.width),
@@ -175,19 +160,28 @@ final class MovieChannel: RecordingSink {
     func readyForAudio() throws -> Bool { try ready(.audio) }
 
     func reserve() throws -> CVPixelBuffer? {
-        guard try ready(.video) else { return nil }
-        guard let pool = adaptor.pixelBufferPool else { throw failure("Sem memória de vídeo disponível.") }
+        if encoder == nil {
+            guard try ready(.video) else { return nil }
+        }
+        guard let pool = encoder?.pool ?? adaptor?.pixelBufferPool else { throw failure("Sem memória de vídeo disponível.") }
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
-            [kCVPixelBufferPoolAllocationThresholdKey as String: 5] as CFDictionary, &buffer)
+            [kCVPixelBufferPoolAllocationThresholdKey as String: encoder == nil ? 5 : RealtimeEncoder.maxPending + 1] as CFDictionary, &buffer)
         if status == kCVReturnWouldExceedAllocationThreshold { return nil }
         guard status == kCVReturnSuccess, let buffer else { throw failure("Falhou a reserva de imagem.") }
         return buffer
     }
 
     func append(_ buffer: CVPixelBuffer, at time: CMTime) throws {
-        guard adaptor.append(buffer, withPresentationTime: time) else {
+        guard let adaptor, adaptor.append(buffer, withPresentationTime: time) else {
             throw failure("O codificador recusou uma imagem.")
+        }
+        videoCount += 1
+    }
+
+    func appendCompressed(_ sample: CMSampleBuffer) throws {
+        guard encoder != nil, video.append(sample) else {
+            throw failure("O ficheiro recusou uma imagem já comprimida.")
         }
         videoCount += 1
     }

@@ -1,6 +1,6 @@
 # AppCam para iPhone
 
-**Versão 0.2.0, build 2.** Duas saídas independentes em 16:9 e 9:16. Usa uma objetiva, duas traseiras ou um par de câmaras frontal e traseira quando o iPhone admite essa combinação. A interface SwiftUI mostra os dois cortes lado a lado ou sobrepostos. Sem anúncios, compras internas, marcas de água ou telemetria.
+**Versão 0.2.0, build 4.** Duas saídas independentes em 16:9 e 9:16. Usa uma objetiva, duas traseiras ou um par de câmaras frontal e traseira quando o iPhone admite essa combinação. A interface SwiftUI mostra os dois cortes lado a lado ou sobrepostos. Sem anúncios, compras internas, marcas de água ou telemetria.
 
 A atualização usa o mesmo identificador `dev.appcam.ios` e mantém a biblioteca da 0.1.0. Instala por cima da aplicação com a mesma equipa pessoal. **Não desinstales a versão anterior** para atualizar. Consulta o [registo da primeira compilação](Docs/IOS-BUILD.md) e as [alterações da 0.2.0](Docs/V0.2.0.md).
 
@@ -35,6 +35,8 @@ Ver [execução da app com Xcode](https://developer.apple.com/documentation/xcod
 | --- | ---: | ---: | --- |
 | 1080p | 12 Mb/s | 22 Mb/s | H.264 |
 | 4K | 38 Mb/s | 60 Mb/s | HEVC |
+
+Em SDR a 60 FPS com pelo menos uma saída 4K, o VideoToolbox comprime os dois fluxos em HEVC com aceleração obrigatória. Os MOV recebem as amostras comprimidas. Nas restantes configurações, o AVAssetWriter trata a compressão. Apple Log requer sinal de 10 bits, usa HEVC Main10 e a biblioteca avisa quando não consegue confirmar a etiqueta de curva na pista.
 
 Alta multiplica o débito alvo por 1,35. Eco reduz o débito para dois terços e limita a atualização do visor. As cadências independentes usam divisores inteiros de uma frequência de captura comum. As combinações exatas são 24/24, 25/25, 30/30, 50/50, 60/60, 25/50, 50/25, 30/60 e 60/30 quando disponíveis.
 

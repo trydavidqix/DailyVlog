@@ -23,6 +23,20 @@ struct SegmentKey: Codable, Hashable, Sendable {
     var next: SegmentKey { SegmentKey(take: take, number: number + 1) }
 }
 
+/// Aggregate counters only. A missing entry means a pre-0.2.0 receipt.
+struct EncoderMetrics: Codable, Sendable {
+    var direct = false
+    var hardwareConfirmed = false
+    var speedHint = false
+    var bufferLimitH = 0
+    var bufferLimitV = 0
+    var pendingLimit = 0
+    var peakPending = 0
+    var writerWaits = 0
+    var compressionErrors = 0
+    var rotation = 0
+}
+
 enum PhotoState: String, Codable, Sendable { case local, pending, saved, uncertain }
 
 /// Persistent receipt. A writable MOV is only a candidate until it has been
@@ -41,6 +55,7 @@ struct Segment: Codable, Identifiable, Sendable {
     var droppedByGPU: Int?
     var droppedByEncoder: Int?
     var sourceGaps: Int?
+    var encoding: EncoderMetrics?
     var effectiveVerticalFPS: Double { duration > 0 ? Double(verticalFrames ?? pairs) / duration : 0 }
     var effectiveHorizontalFPS: Double { duration > 0 ? Double(horizontalFrames ?? pairs) / duration : 0 }
     var cameraLosses = 0

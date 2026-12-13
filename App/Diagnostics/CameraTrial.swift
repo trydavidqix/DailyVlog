@@ -43,6 +43,7 @@ struct TrialResult: Codable, Sendable {
     var secondary: TrialTrack?
     var sourceSize: String?
     var enlarged: String?
+    var encoding: EncoderMetrics?
     var sensorDrops = 0
     var sensorIntervalsMissing = 0
     var writerDrops = 0
@@ -52,16 +53,39 @@ struct TrialResult: Codable, Sendable {
     var thermal = 0
     var pressure = 0
     var filesRemoved = true
+
+    // A minor timing irregularity or a thermal stop is not a hardware limit.
+    var sustainedOverload: Bool {
+        guard status == "review", filesRemoved, issueCount == 0,
+              thermal < LoadLevel.serious.rawValue, pressure < LoadLevel.serious.rawValue,
+              let primary, let secondary, min(primary.seconds, secondary.seconds) >= 3.5 else { return false }
+        let refused = writerDrops + gpuDrops
+        return refused > 0 && Double(refused) / Double(max(1, primary.frames + refused)) > 0.05
+    }
 }
 
 struct TrialReport: Codable {
     var state = "ready"
     var results: [TrialResult] = []
     var platform = "physical"
+    var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    var logSensorFormats = [UInt32]()
     var supportedRoutes = [String]()
     var availableProfiles = [String]()
     var logAvailable = false
     var native2x = false
+
+    static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Check.json") }
+
+    /// The report applies only to the same build and primary rear camera.
+    /// A new check starts with an empty report so it can remeasure all profiles.
+    static func restrictedModes() -> Set<String> {
+        guard let data = try? Data(contentsOf: url),
+              let report = try? JSONDecoder().decode(Self.self, from: data),
+              report.state == "done", let build = report.build,
+              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return [] }
+        return Set(report.results.filter(\.sustainedOverload).map(\.profile))
+    }
 }
 
 final class TrialSession: @unchecked Sendable {
@@ -132,6 +156,7 @@ final class TrialSession: @unchecked Sendable {
         result.thermal = conditions.system.rawValue
         result.pressure = conditions.camera.rawValue
         if let original {
+            result.encoding = original.encoding
             result.sensorDrops = original.cameraLosses
             result.sensorIntervalsMissing = original.sourceGaps ?? 0
             result.writerDrops = original.droppedByEncoder ?? 0
@@ -178,10 +203,14 @@ private final class TrialCoordinator: ObservableObject {
     private var recording = false
     private var stopping = false
     private var timeout: Task<Void, Never>?
-    private let reportURL = URL.cachesDirectory.appendingPathComponent("AppCam-Check.json")
+    private var readySince: ContinuousClock.Instant?
 
     var running: Bool { engine != nil }
     var finished: Bool { report.state == "done" || report.state == "cancelled" || report.state == "error" }
+
+    func present() {
+        if !running && !finished { write() }
+    }
 
     func start() {
         guard !running, !finished else { return }
@@ -213,7 +242,7 @@ private final class TrialCoordinator: ObservableObject {
     private func write() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(report).write(to: reportURL, options: [.atomic, .completeFileProtection])
+        try? encoder.encode(report).write(to: TrialReport.url, options: [.atomic, .completeFileProtection])
     }
 
     private func receive(_ state: CameraState) {
@@ -221,7 +250,10 @@ private final class TrialCoordinator: ObservableObject {
         camera = state
         if state.phase == .failed && !recording { finish("error"); return }
         guard !stopping, !recording, index < profiles.count else { return }
-        if state.phase == .configuring { waitingForProfile = false }
+        if state.phase == .configuring {
+            waitingForProfile = false
+            readySince = nil
+        }
         guard state.phase == .ready, state.videoReady, state.audioReady, !waitingForProfile else { return }
         let profile = profiles[index]
         if index == 0 {
@@ -230,6 +262,7 @@ private final class TrialCoordinator: ObservableObject {
                 $0.quality == .standard && $0.horizontal.fps == $0.vertical.fps
             }.map(\.label)
             report.logAvailable = state.capabilities.log
+            report.logSensorFormats = state.capabilities.logSensorFormats
             report.native2x = state.capabilities.native2x
         }
         guard state.conditions.load < .serious && state.canStart else { finish("cancelled"); return }
@@ -247,6 +280,9 @@ private final class TrialCoordinator: ObservableObject {
             engine?.select(profile: profile)
             return
         }
+        // Allow orientation and exposure to settle in preview before opening files.
+        guard let readySince else { self.readySince = .now; return }
+        guard readySince.duration(to: .now) >= .milliseconds(650) else { return }
         recording = true
         report.state = "capture-\(index + 1)"
         write()
@@ -257,6 +293,7 @@ private final class TrialCoordinator: ObservableObject {
     private func advance(_ result: TrialResult) {
         guard running else { return }
         recording = false
+        readySince = nil
         attempted = false
         report.results.append(result)
         index += 1
@@ -300,6 +337,7 @@ struct TrialScreen: View {
             VStack(spacing: 16) {
                 CameraMark()
                 Text("AppCam · Teste 4K").font(.title2.bold())
+                Text("Compilação \(model.report.build ?? "–")").font(.caption).foregroundStyle(Palette.secondary)
                 if model.running {
                     Text(model.camera.profile.label).monospacedDigit()
                     if let renderer = model.renderer {
@@ -342,6 +380,7 @@ struct TrialScreen: View {
             .padding(20).multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.base.ignoresSafeArea())
+            .onAppear { model.present() }
             .onChange(of: phase) { _, value in if value == .background { model.cancel() } }
         }
     }

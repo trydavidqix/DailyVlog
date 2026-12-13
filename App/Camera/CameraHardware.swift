@@ -17,6 +17,8 @@ struct CameraCapabilities {
     var tapFocus = false
     var standard = false
     var log = false
+    var logSensorFormats: [UInt32] = []
+    var unstableProfiles: [String] = []
     var alternateColorProfiles: [CaptureProfile] = []
     var microphone = false
 }
@@ -116,8 +118,9 @@ final class CameraHardware {
                       $0.minFrameRate <= Double(p.fps) && $0.maxFrameRate >= Double(p.fps)
                   }) else { continue }
             if p.log {
-                guard #available(iOS 17.4, *), !multi, format.supportedColorSpaces.contains(.appleLog),
-                      type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else { continue }
+                // The sensor's native FourCC and the video output format may differ.
+                // Require a genuine Apple Log mode here, then 10-bit YCbCr at the output.
+                guard #available(iOS 17.4, *), !multi, format.supportedColorSpaces.contains(.appleLog) else { continue }
             } else {
                 guard full || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                       format.supportedColorSpaces.contains(.sRGB) else { continue }
@@ -137,6 +140,7 @@ final class CameraHardware {
                 rank = score
             }
             if !full { rank += 15 }
+            if p.log && type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange { rank += 200 }
             if rank > bestRank { bestRank = rank; best = format }
         }
         return best
@@ -159,10 +163,9 @@ final class CameraHardware {
         caps.lensNames = names
         caps.microphone = enableMic
         if #available(iOS 17.4, *), !multi, kind == .video {
-            caps.log = primary.formats.contains {
-                $0.supportedColorSpaces.contains(.appleLog) &&
-                CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            }
+            let logFormats = primary.formats.filter { $0.supportedColorSpaces.contains(.appleLog) }
+            caps.logSensorFormats = Set(logFormats.map { CMFormatDescriptionGetMediaSubType($0.formatDescription) }).sorted()
+            caps.log = !logFormats.isEmpty
         }
         guard !requested.log || caps.log else { throw RecordingError.camera("Apple Log indisponível nesta configuração.") }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
@@ -171,7 +174,16 @@ final class CameraHardware {
         var formatTable: [FormatKey: [AVCaptureDevice.Format]] = [:]
         var encoderTable: [String: Bool] = [:]
         var tried = Set<FormatKey>()
+        let restricted = route == .rear && kind == .video ? TrialReport.restrictedModes() : []
+        caps.unstableProfiles = restricted.sorted()
+        func excluded(_ p: CaptureProfile) -> Bool {
+            guard !p.log, p.quality != .eco, !restricted.isEmpty else { return false }
+            var normal = p
+            normal.quality = .standard
+            return restricted.contains(normal.label)
+        }
         let modes = CaptureProfile.choices(log: requested.log).filter { p in
+            if excluded(p) { return false }
             if kind == .photo && (p.fps != 30 || p.minimumFPS != 30 || p.quality != .standard) { return false }
             let key = FormatKey(p, multi: multi)
             if tried.insert(key).inserted {
@@ -194,6 +206,7 @@ final class CameraHardware {
             var valid = [FormatKey: Bool]()
             var sideValidation = [String: Bool]()
             caps.alternateColorProfiles = CaptureProfile.choices(log: !requested.log).filter { p in
+                if excluded(p) { return false }
                 let key = FormatKey(p, multi: false)
                 if valid[key] == nil {
                     valid[key] = findFormat(p, side: .horizontal, camera: primary, multi: false,
@@ -380,7 +393,9 @@ final class CameraHardware {
             let supported = pipe.availableVideoPixelFormatTypes
             let actual: OSType
             if supported.contains(expected) { actual = expected }
-            else if !profile.log && supported.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            else if profile.log && supported.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
+                actual = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            } else if !profile.log && supported.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
                 actual = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             } else { throw RecordingError.camera("Não há uma saída YCbCr compatível com este perfil.") }
             pipe.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: actual]

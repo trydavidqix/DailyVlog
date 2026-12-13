@@ -27,7 +27,8 @@ final class PairRecorder {
 
     init(key: SegmentKey, directory: URL, profile: CaptureProfile,
          firstAudio: CMSampleBuffer, renderer: ImageRenderer, queue: DispatchQueue,
-         live: Bool = false, cameraMode: String? = nil, onFailure: ((Error) -> Void)? = nil) throws {
+         live: Bool = false, cameraMode: String? = nil, useCompression: Bool? = nil,
+         onFailure: ((Error) -> Void)? = nil) throws {
         self.onFailure = onFailure
         self.renderer = renderer
         self.queue = queue
@@ -39,12 +40,20 @@ final class PairRecorder {
         var audio = AudioPipeline(format: format)
         try audio.enqueue(firstAudio)
         self.audio = audio
+        let compressed = live && (useCompression ?? RealtimeEncoder.preferred(profile))
         let first = try MovieChannel(url: directory.appendingPathComponent(key.videoName(.horizontal)),
-                                     side: .horizontal, profile: profile, microphone: format, planar: live)
+                                     side: .horizontal, profile: profile, microphone: format, planar: live,
+                                     compressed: compressed)
         do {
             let second = try MovieChannel(url: directory.appendingPathComponent(key.videoName(.vertical)),
-                                          side: .vertical, profile: profile, microphone: format, planar: live)
+                                          side: .vertical, profile: profile, microphone: format, planar: live,
+                                          compressed: compressed)
             channels = ChannelPair(horizontal: first, vertical: second)
+            if let a = first.encoder, let b = second.encoder {
+                metrics.direct = true
+                metrics.hardwareConfirmed = a.hardwareConfirmed && b.hardwareConfirmed
+                metrics.speedHint = a.speedHint && b.speedHint
+            }
         } catch {
             first.cancelIfEmpty()
             throw error
@@ -63,7 +72,7 @@ final class PairRecorder {
     func receiveAudio(_ packet: CMSampleBuffer) throws {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !closing, !audioFailed, !liveFailed else { return }
-        if draining && inFlight == 0 {
+        if draining && inFlight == 0 && encoded.isEmpty {
             guard let end, !audio.hasReached(end) else { return }
         }
         do {
@@ -125,6 +134,7 @@ final class PairRecorder {
             try horizontal.start(at: earliest)
             try vertical.start(at: earliest)
             startPTS = earliest
+            metrics.rotation = pair.first.rotation.rawValue
             cadenceStart = pts
             segment.actualSource = [pair.first, pair.second].compactMap { $0 }.map {
                 "\(Int($0.size.width)) × \(Int($0.size.height))"
@@ -137,6 +147,10 @@ final class PairRecorder {
         }
         previousTick = tick
         previousSecondaryPTS = otherPTS
+        if direct && encoded.count + inFlight >= RealtimeEncoder.maxPending {
+            metrics.pendingLimit += 1
+            return try rejectBeforeAppend()
+        }
         guard inFlight < 3 else {
             segment.droppedByGPU = (segment.droppedByGPU ?? 0) + 1
             segment.rejectedPairs += 1
@@ -159,10 +173,16 @@ final class PairRecorder {
                 if profile.log && !PlaneRenderer.hasLog(source.pixel) {
                     throw RecordingError.camera("O sinal Apple Log não foi confirmado pela câmara.")
                 }
-                guard try channel.readyForVideo() else { return try rejectBeforeAppend() }
+                if !direct {
+                    guard try channel.readyForVideo() else { return try rejectBeforeAppend() }
+                }
                 images.append((channel, source.pixel, source.pts))
             } else {
-                guard let surface = try channel.reserve() else { return try rejectBeforeAppend() }
+                guard let surface = try channel.reserve() else {
+                    if side == .horizontal { metrics.bufferLimitH += 1 }
+                    else { metrics.bufferLimitV += 1 }
+                    return try rejectBeforeAppend()
+                }
                 work.append((source, surface))
                 images.append((channel, surface, source.pts))
             }
@@ -189,6 +209,10 @@ final class PairRecorder {
             guard !liveFailed else { continue }
             do {
                 guard ok else { throw RecordingError.capacity("Metal falhou ao concluir um fotograma.") }
+                if direct {
+                    try compress(pending)
+                    continue
+                }
                 guard try pending.images.allSatisfy({ try $0.0.readyForVideo() }) else {
                     try rejectBeforeAppend()
                     continue
@@ -203,22 +227,120 @@ final class PairRecorder {
                     if count > 0 { segment.note("O último fotograma só chegou a uma das saídas.") }
                     throw error
                 }
-                if let previous = window.last, CMTimeSubtract(pending.primaryPTS, previous).seconds > 1.5 / Double(profile.fps) {
-                    segment.discontinuity = true
+                try confirmVideo(start: pending.primaryPTS, finish: pending.finish)
+            } catch { abortLive(error) }
+        }
+    }
+
+    /// An encoded group keeps compressed samples only. Never retain all the
+    /// originating 4K surfaces while waiting for the other file to catch up.
+    private final class EncodedGroup {
+        let start: CMTime
+        let end: CMTime
+        let sides: [VideoSide]
+        var samples = [VideoSide: CMSampleBuffer]()
+        var failed = false
+        var waitingForWriter = false
+
+        init(_ frame: ScheduledFrame) {
+            start = frame.primaryPTS
+            end = frame.finish
+            sides = frame.images.map { $0.0.side }
+        }
+    }
+
+    private var encoded: [EncodedGroup] = []
+    private var scheduledRetry = false
+    private var flushing = false
+    private var metrics = EncoderMetrics()
+    private var direct: Bool { horizontal.encoder != nil }
+
+    private func compress(_ frame: ScheduledFrame) throws {
+        let group = EncodedGroup(frame)
+        encoded.append(group)
+        metrics.peakPending = max(metrics.peakPending, encoded.count)
+        for (channel, surface, pts) in frame.images {
+            let side = channel.side
+            guard let encoder = channel.encoder else {
+                throw RecordingError.capacity("O codificador de vídeo não arrancou.")
+            }
+            encoder.encode(surface, pts: pts) { [weak self, weak group] sample in
+                self?.queue.async { [weak self, weak group] in
+                    guard let self, let group, !self.closing, !self.liveFailed else { return }
+                    if let sample { group.samples[side] = sample }
+                    else { group.failed = true }
+                    self.deliverCompressed()
                 }
-                window.confirm(pts: pending.primaryPTS, finish: pending.finish, epoch: pending.primaryPTS.epoch)
-                segment.pairs += 1
-                segment.horizontalFrames = horizontal.videoCount
-                segment.verticalFrames = vertical.videoCount
-                if let origin { segment.duration = CMTimeSubtract(pending.finish, origin).seconds }
-                _ = try writeAudio(final: false)
-                onCommit?()
-            } catch {
-                liveFailed = true
-                segment.note(error.localizedDescription)
-                if !draining { onFailure?(error) }
             }
         }
+    }
+
+    private func deliverCompressed() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !closing, !liveFailed else { return }
+        do {
+            while let group = encoded.first {
+                if group.failed {
+                    // Continuing after discarding a reference picture could make
+                    // all following P-frames undecodable until the next keyframe.
+                    metrics.compressionErrors += 1
+                    segment.droppedByEncoder = (segment.droppedByEncoder ?? 0) + 1
+                    segment.rejectedPairs += 1
+                    throw RecordingError.capacity("O codificador perdeu uma imagem de referência.")
+                }
+                guard group.samples.count == group.sides.count else { return }
+                let targets = group.sides.map { $0 == .horizontal ? horizontal : vertical }
+                guard try targets.allSatisfy({ try $0.readyForVideo() }) else {
+                    if !group.waitingForWriter {
+                        metrics.writerWaits += 1
+                        group.waitingForWriter = true
+                    }
+                    if !scheduledRetry {
+                        scheduledRetry = true
+                        queue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
+                            self?.scheduledRetry = false
+                            self?.deliverCompressed()
+                        }
+                    }
+                    return
+                }
+                var count = 0
+                do {
+                    for channel in targets {
+                        guard let packet = group.samples[channel.side] else {
+                            throw RecordingError.capacity("A imagem comprimida está incompleta.")
+                        }
+                        try channel.appendCompressed(packet)
+                        count += 1
+                    }
+                } catch {
+                    if count > 0 { segment.note("O último fotograma só chegou a uma das saídas.") }
+                    throw error
+                }
+                encoded.removeFirst()
+                try confirmVideo(start: group.start, finish: group.end)
+            }
+        } catch { abortLive(error) }
+    }
+
+    private func abortLive(_ error: Error) {
+        liveFailed = true
+        encoded.removeAll()
+        segment.note(error.localizedDescription)
+        if !draining { onFailure?(error) }
+    }
+
+    private func confirmVideo(start: CMTime, finish: CMTime) throws {
+        if let previous = window.last, CMTimeSubtract(start, previous).seconds > 1.5 / Double(profile.fps) {
+            segment.discontinuity = true
+        }
+        window.confirm(pts: start, finish: finish, epoch: start.epoch)
+        segment.pairs += 1
+        segment.horizontalFrames = horizontal.videoCount
+        segment.verticalFrames = vertical.videoCount
+        if let origin { segment.duration = CMTimeSubtract(finish, origin).seconds }
+        _ = try writeAudio(final: false)
+        onCommit?()
     }
 
     var onCommit: (() -> Void)?
@@ -310,10 +432,21 @@ final class PairRecorder {
             queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in awaitMetal(until: deadline) }
             return
         }
-        if inFlight > 0 {
+        if !flushing {
+            flushing = true
+            horizontal.encoder?.flush()
+            vertical.encoder?.flush()
+        }
+        if !encoded.isEmpty && DispatchTime.now() < deadline {
+            queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in awaitMetal(until: deadline) }
+            return
+        }
+        if inFlight > 0 || !encoded.isEmpty {
             liveFailed = true
+            encoded.removeAll()
             segment.note("Não foi possível concluir os últimos fotogramas a tempo.")
         }
+        segment.encoding = metrics
         drainAudio(until: .now() + .milliseconds(350))
     }
 

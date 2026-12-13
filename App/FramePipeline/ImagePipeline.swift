@@ -121,7 +121,9 @@ final class PlaneRenderer {
                           uint2 p [[thread_position_in_grid]]) {
         const float2 outSize = float2(dst.get_width(), dst.get_height());
         if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
-        const float2 input = float2(src.get_width(), src.get_height());
+        // For 4:2:2 chroma convert the source extent to square-pixel geometry
+        // before mapping to the 4:2:0 output. Normalized sampling averages rows.
+        const float2 input = float2(src.get_width(), float(src.get_height()) * (flags.w == 2 ? 0.5f : 1.0f));
         const float2 oriented = (flags.x & 1) != 0 ? input.yx : input;
         const float2 ratios = oriented / outSize;
         const float2 uv = ((float2(p) + 0.5f) - outSize * 0.5f)
@@ -131,7 +133,15 @@ final class PlaneRenderer {
         else if (flags.x == 2) t = 1.0f - uv;
         else if (flags.x == 3) t = float2(1.0f - uv.y, uv.x);
         constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-        float4 v = src.sample(linearSampler, t);
+        float4 v;
+        if (flags.w == 2) {
+            // Average adjacent source rows explicitly. A single bilinear lookup
+            // can quantize the half-row position on a hardware sampler.
+            const float2 halfRow = float2(0.0f, 0.5f / float(src.get_height()));
+            v = (src.sample(linearSampler, t - halfRow) + src.sample(linearSampler, t + halfRow)) * 0.5f;
+        } else {
+            v = src.sample(linearSampler, t);
+        }
         if (flags.y != 0) {
             v = flags.z == 0 ? (v * 219.0f + 16.0f) / 255.0f
                              : ((v - 128.0f / 255.0f) * 224.0f + 128.0f) / 255.0f;
@@ -173,7 +183,8 @@ final class PlaneRenderer {
 
     static func hasLog(_ source: CVPixelBuffer) -> Bool {
         guard #available(iOS 17.2, *),
-              CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+              [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange]
+                .contains(CVPixelBufferGetPixelFormatType(source)),
               let tag = CVBufferCopyAttachment(source, kCVImageBufferLogTransferFunctionKey, nil) else { return false }
         return CFEqual(tag, kCVImageBufferLogTransferFunction_AppleLog)
     }
@@ -208,10 +219,11 @@ final class PlaneRenderer {
             for (frame, output) in work {
                 let input = frame.pixel
                 let full = CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                let chroma422 = log && CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
                 let expected = log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 guard CVPixelBufferGetPlaneCount(input) == 2, CVPixelBufferGetPlaneCount(output) == 2,
                       CVPixelBufferGetPixelFormatType(output) == expected,
-                      CVPixelBufferGetPixelFormatType(input) == expected || (full && !log) else {
+                      CVPixelBufferGetPixelFormatType(input) == expected || chroma422 || (full && !log) else {
                     throw RecordingError.camera("A câmara mudou o formato de cor.")
                 }
                 try Self.tag(output, like: input, log: log)
@@ -221,7 +233,7 @@ final class PlaneRenderer {
                     let src = try texture(input, plane: plane, format: format, keep: &keep)
                     let dst = try texture(output, plane: plane, format: format, keep: &keep)
                     var flags = SIMD4<UInt32>(UInt32(frame.rotation.rawValue / 90), full ? 1 : 0,
-                                              UInt32(plane), log ? 1 : 0)
+                                              UInt32(plane), chroma422 && plane == 1 ? 2 : (log ? 1 : 0))
                     encoder.setTexture(src, index: 0)
                     encoder.setTexture(dst, index: 1)
                     encoder.setBytes(&flags, length: MemoryLayout.size(ofValue: flags), index: 0)

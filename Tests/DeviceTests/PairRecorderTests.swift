@@ -364,6 +364,14 @@ extension PairRecorderTests {
     }
 
     func testLiveWriterMaintainsIndependentRealSamplesAndSharedAudio() async throws {
+        try await checkLiveWriter(compressed: false)
+    }
+
+    func testVideoToolboxPassthroughPreservesIndependentTimestampsAndAudio() async throws {
+        try await checkLiveWriter(compressed: true)
+    }
+
+    private func checkLiveWriter(compressed: Bool) async throws {
         let renderer = try makeRenderer()
         let folder = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -371,7 +379,7 @@ extension PairRecorderTests {
         let key = SegmentKey()
         let profile = CaptureProfile(.hd, 60, .hd, 30)
         let recorder = try PairRecorder(key: key, directory: folder, profile: profile,
-            firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue, live: true,
+            firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue, live: true, useCompression: compressed,
             onFailure: { error in XCTFail(error.localizedDescription) })
         let source = try surface(1920, 1080)
         try fill(source)
@@ -391,6 +399,11 @@ extension PairRecorderTests {
         XCTAssertEqual(segment.soundPackets, 12)
         XCTAssertEqual(segment.horizontalFrames, 24)
         XCTAssertEqual(segment.verticalFrames, 12)
+        XCTAssertEqual(segment.encoding?.direct, compressed)
+        XCTAssertEqual(segment.encoding?.compressionErrors, 0)
+        if compressed {
+            XCTAssertTrue((1...RealtimeEncoder.maxPending).contains(segment.encoding?.peakPending ?? 0))
+        }
         XCTAssertEqual(segment.lossCount, 0)
         XCTAssertTrue(segment.issues.isEmpty, segment.issues.joined())
         for side in VideoSide.allCases {
@@ -420,6 +433,32 @@ extension PairRecorderTests {
         }
     }
 
+    func testOnlySustainedMeasuredRejectionsRestrictAProfile() {
+        let track = TrialTrack(width: 3840, height: 2160, frames: 180, fps: 45, seconds: 4,
+                               startDeltaMs: 0, endDeltaMs: 0, maxFrameGapMs: 50, timestampsIncrease: true)
+        var result = TrialResult(profile: "4K", status: "review", primary: track, secondary: track)
+        result.sensorIntervalsMissing = 1
+        XCTAssertFalse(result.sustainedOverload)
+        result.writerDrops = 60
+        XCTAssertTrue(result.sustainedOverload)
+        result.thermal = LoadLevel.serious.rawValue
+        XCTAssertFalse(result.sustainedOverload)
+        result.thermal = 0
+        result.secondary = nil
+        XCTAssertFalse(result.sustainedOverload)
+    }
+
+    func testEncoderSelectionUsesOneCodecFamilyForFastUHD() {
+        let mixed = CaptureProfile(.uhd, 60, .hd, 60)
+        XCTAssertTrue(RealtimeEncoder.preferred(mixed))
+        XCTAssertEqual(MovieChannel.codec(mixed, side: .horizontal), .hevc)
+        XCTAssertEqual(MovieChannel.codec(mixed, side: .vertical), .hevc)
+        XCTAssertFalse(RealtimeEncoder.preferred(.mixed30))
+        XCTAssertFalse(RealtimeEncoder.preferred(CaptureProfile(.uhd, 50, .hd, 50)))
+        XCTAssertFalse(RealtimeEncoder.preferred(.hd60))
+        XCTAssertTrue(RealtimeEncoder.preferred(.uhd60))
+    }
+
     func testLogRequiresRealTenBitSignalAndTag() throws {
         let eight = try surface(192, 108)
         let ten = try surface(192, 108, tenBit: true)
@@ -434,6 +473,49 @@ extension PairRecorderTests {
             try PlaneRenderer.tag(out, like: ten, log: true)
             XCTAssertTrue(PlaneRenderer.hasLog(out))
         }
+    }
+
+    func test422LogTagRequiresTenBitsAndIsPreservedByMetal() async throws {
+        guard #available(iOS 17.2, *) else { return }
+        let renderer = try makeRenderer()
+        let planes = try XCTUnwrap(renderer.planes)
+        var pixel: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                                    kCVPixelBufferMetalCompatibilityKey as String: true]
+        let code = CVPixelBufferCreate(kCFAllocatorDefault, 192, 108, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                                       attrs as CFDictionary, &pixel)
+        XCTAssertEqual(code, kCVReturnSuccess)
+        let src = try XCTUnwrap(pixel)
+        XCTAssertFalse(PlaneRenderer.hasLog(src))
+        CVBufferSetAttachment(src, kCVImageBufferLogTransferFunctionKey,
+                              kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
+        XCTAssertTrue(PlaneRenderer.hasLog(src))
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(src, []), kCVReturnSuccess)
+        for plane in 0...1 {
+            let start = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(src, plane))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(src, plane)
+            let height = CVPixelBufferGetHeightOfPlane(src, plane)
+            for row in 0..<height {
+                let values = start.advanced(by: row * stride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<192 { values[x] = UInt16(plane == 0 ? 384 : (row % 2 == 0 ? 128 : 896)) << 6 }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(src, [])
+        let out = try surface(192, 108, tenBit: true)
+        let done = expectation(description: "10-bit 4:2:2 to 4:2:0")
+        try planes.submit([(SensorFrame(pixel: src, pts: .zero, rotation: .up), out)], log: true) { success in
+            XCTAssertTrue(success)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertTrue(PlaneRenderer.hasLog(out))
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(out, .readOnly), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+        let luma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(out, 0)).assumingMemoryBound(to: UInt16.self)
+        let chroma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(out, 1)).assumingMemoryBound(to: UInt16.self)
+        XCTAssertEqual(Int(luma[34] >> 6), 384, accuracy: 1)
+        XCTAssertEqual(Int(chroma[34] >> 6), 512, accuracy: 2)
+        XCTAssertEqual(Int(chroma[35] >> 6), 512, accuracy: 2)
     }
 
     func testMicMeterUsesSignalAndMixedEncoderSettings() throws {
