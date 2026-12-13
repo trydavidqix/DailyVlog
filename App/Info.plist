@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>AppCam</string>
+	<string>Daily Vlog</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,11 +25,11 @@
 	<key>NSMotionUsageDescription</key>
 	<string>O nível de horizonte usa a inclinação do iPhone apenas no visor.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>A AppCam usa uma ou duas câmaras para fotografar e gravar em formato horizontal e vertical.</string>
+	<string>O Daily Vlog usa uma ou duas câmaras para fotografar e gravar em formato horizontal e vertical.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>A AppCam grava o som do microfone em ambos os vídeos.</string>
+	<string>O Daily Vlog grava o som do microfone em ambos os vídeos.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>A AppCam guarda automaticamente as duas fotos ou os dois vídeos de cada captura.</string>
+	<string>O Daily Vlog guarda automaticamente as duas fotos ou os dois vídeos de cada captura.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
