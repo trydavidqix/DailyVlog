@@ -28,6 +28,8 @@ struct EncoderMetrics: Codable, Sendable {
     var direct = false
     var hardwareConfirmed = false
     var speedHint = false
+    var peakHint: Bool?
+    var strategy: String?
     var bufferLimitH = 0
     var bufferLimitV = 0
     var pendingLimit = 0

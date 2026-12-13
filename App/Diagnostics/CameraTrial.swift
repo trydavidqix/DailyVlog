@@ -80,11 +80,12 @@ struct TrialReport: Codable {
     /// The report applies only to the same build and primary rear camera.
     /// A new check starts with an empty report so it can remeasure all profiles.
     static func restrictedModes() -> Set<String> {
+        let limits = EncoderSurvey.load()?.overloaded ?? []
         guard let data = try? Data(contentsOf: url),
               let report = try? JSONDecoder().decode(Self.self, from: data),
               report.state == "done", let build = report.build,
-              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return [] }
-        return Set(report.results.filter(\.sustainedOverload).map(\.profile))
+              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return limits }
+        return limits.union(report.results.filter(\.sustainedOverload).map(\.profile))
     }
 }
 
@@ -194,8 +195,11 @@ private final class TrialCoordinator: ObservableObject {
     @Published private(set) var camera = CameraState()
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
-    let profiles = [CaptureProfile.mixed30, CaptureProfile(.uhd, 50, .hd, 50),
-                    CaptureProfile(.uhd, 60, .hd, 60), CaptureProfile.uhd60]
+    let profiles: [CaptureProfile] = {
+        let fast = [CaptureProfile(.uhd, 60, .hd, 60), CaptureProfile.uhd60]
+        if ProcessInfo.processInfo.arguments.contains("-AppCamFastOnly") { return fast }
+        return [.mixed30, CaptureProfile(.uhd, 50, .hd, 50)] + fast
+    }()
     private var engine: CaptureEngine?
     private var index = 0
     private var waitingForProfile = false
@@ -370,7 +374,7 @@ struct TrialScreen: View {
                     Button("Abrir AppCam") { leave = true }.buttonStyle(.borderedProminent)
                 } else {
                     Text("Posiciona o iPhone na horizontal, com a câmara traseira virada para uma cena sem dados pessoais.")
-                    Text("Ao iniciar, a câmara e o microfone captam até quatro pares de vídeos de 10 segundos. Os ficheiros temporários são apagados após a medição. Só ficam as métricas. Nada é enviado para Fotos.")
+                    Text("Ao iniciar, a câmara e o microfone captam até \(model.profiles.count) pares de vídeos de 10 segundos. Os ficheiros temporários são apagados após a medição. Só ficam as métricas. Nada é enviado para Fotos.")
                         .font(.subheadline).foregroundStyle(Palette.secondary)
                     Button("Iniciar teste local") { model.start() }.buttonStyle(.borderedProminent).tint(Palette.mint)
                         .foregroundStyle(.black)

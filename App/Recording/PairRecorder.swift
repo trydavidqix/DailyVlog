@@ -53,6 +53,8 @@ final class PairRecorder {
                 metrics.direct = true
                 metrics.hardwareConfirmed = a.hardwareConfirmed && b.hardwareConfirmed
                 metrics.speedHint = a.speedHint && b.speedHint
+                metrics.peakHint = a.peakHint && b.peakHint
+                metrics.strategy = a.plan.rawValue
             }
         } catch {
             first.cancelIfEmpty()

@@ -433,6 +433,41 @@ extension PairRecorderTests {
         }
     }
 
+    func testCalibrationRejectsSoftwarePartialAndOverheatedRuns() {
+        var survey = EncoderSurvey()
+        func record(_ plan: EncoderPlan, _ seconds: Double) -> EncoderRun {
+            EncoderRun(plan: plan, dual: false, status: "complete", hardware: true, framesH: 120,
+                       framesV: 120, seconds: seconds)
+        }
+        var software = record(.avcPeak, 0.6)
+        software.hardware = false
+        var partial = record(.hevcAVC, 1)
+        partial.framesV = 107
+        var hot = record(.avcHEVC, 0.8)
+        hot.thermal = 2
+        survey.runs = [software, partial, hot, record(.original, 2.4)]
+        XCTAssertNil(survey.choice(dual: false))
+        XCTAssertTrue(survey.overloaded.isEmpty)
+        survey.runs.append(record(.hevcAVC, 2.2))
+        XCTAssertEqual(survey.overloaded, [CaptureProfile(.uhd, 60, .hd, 60).label])
+        survey.runs.append(record(.hevcPeak, 1.65))
+        XCTAssertTrue(survey.overloaded.isEmpty)
+        survey.runs.append(record(.lowAVC, 1.6))
+        XCTAssertEqual(survey.choice(dual: false), .hevcPeak)
+        survey.runs.append(record(.avcPeak, 1.2))
+        XCTAssertEqual(survey.choice(dual: false), .avcPeak)
+        XCTAssertNil(survey.choice(dual: true))
+    }
+
+    func testMeasuredPlansKeepTheCodecForEachSide() {
+        XCTAssertEqual(EncoderPlan.hevcAVC.codec(.horizontal), kCMVideoCodecType_HEVC)
+        XCTAssertEqual(EncoderPlan.hevcAVC.codec(.vertical), kCMVideoCodecType_H264)
+        XCTAssertEqual(EncoderPlan.avcHEVC.codec(.horizontal), kCMVideoCodecType_H264)
+        XCTAssertEqual(EncoderPlan.avcHEVC.codec(.vertical), kCMVideoCodecType_HEVC)
+        XCTAssertTrue(EncoderPlan.lowHEVC.lowLatency)
+        XCTAssertFalse(EncoderPlan.hevcPeak.lowLatency)
+    }
+
     func testOnlySustainedMeasuredRejectionsRestrictAProfile() {
         let track = TrialTrack(width: 3840, height: 2160, frames: 180, fps: 45, seconds: 4,
                                startDeltaMs: 0, endDeltaMs: 0, maxFrameGapMs: 50, timestampsIncrease: true)

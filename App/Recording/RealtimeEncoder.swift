@@ -1,6 +1,87 @@
 import AVFoundation
 import VideoToolbox
 
+/// Candidate codec pairs are admitted only when VideoToolbox actually opens
+/// both hardware encoders. Long GOP modes request periodic keyframes explicitly.
+enum EncoderPlan: String, Codable, CaseIterable, Sendable {
+    case original, hevcPeak, hevcAVC, avcHEVC, avcPeak, lowHEVC, lowAVC
+
+    var lowLatency: Bool { self == .lowAVC || self == .lowHEVC }
+
+    func codec(_ side: VideoSide) -> CMVideoCodecType {
+        switch self {
+        case .hevcAVC: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        case .avcHEVC: return side == .horizontal ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
+        case .avcPeak, .lowAVC: return kCMVideoCodecType_H264
+        default: return kCMVideoCodecType_HEVC
+        }
+    }
+
+    static func selected(for p: CaptureProfile) -> Self {
+        guard p.horizontal.resolution == .uhd && p.minimumFPS == 60 &&
+                p.quality == .standard && !p.log else { return .hevcPeak }
+        return EncoderSurvey.load()?.choice(dual: p.vertical.resolution == .uhd) ?? .hevcPeak
+    }
+}
+
+struct EncoderRun: Codable, Sendable {
+    let plan: EncoderPlan
+    let dual: Bool
+    var solo = false
+    var status = "unavailable"
+    var hardware = false
+    var peakHint = false
+    var speedHint = false
+    var framesH = 0
+    var framesV = 0
+    var seconds = 0.0
+    var workSeconds = 0.0
+    var thermal = 0
+    var throughput: Double {
+        guard seconds > 0 else { return 0 }
+        return Double(solo ? framesH : min(framesH, framesV)) / seconds
+    }
+}
+
+struct EncoderSurvey: Codable, Sendable {
+    static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Compression.json") }
+    var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    var state = "ready"
+    var runs = [EncoderRun]()
+
+    static func load() -> Self? {
+        guard let data = try? Data(contentsOf: url), let report = try? JSONDecoder().decode(Self.self, from: data),
+              report.state == "done", let build = report.build,
+              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return nil }
+        return report
+    }
+
+    var overloaded: Set<String> {
+        var labels = Set<String>()
+        for dual in [false, true] {
+            let comparable = runs.filter { !$0.solo && $0.dual == dual && $0.hardware &&
+                $0.status == "complete" && $0.thermal < 2 && $0.framesH == $0.framesV }
+            if comparable.count >= 2 && choice(dual: dual) == nil {
+                labels.insert(CaptureProfile(.uhd, 60, dual ? .uhd : .hd, 60).label)
+            }
+        }
+        return labels
+    }
+
+    func choice(dual: Bool) -> EncoderPlan? {
+        let eligible = runs.filter { !$0.solo && $0.dual == dual && $0.hardware && $0.status == "complete" &&
+            $0.thermal < 2 && $0.framesH == $0.framesV && $0.throughput >= 60 }
+        guard let fastest = eligible.max(by: { $0.throughput < $1.throughput }) else { return nil }
+        // Keep HEVC on the main file and a normal GOP when performance is similar.
+        for preferred in [EncoderPlan.hevcPeak, .hevcAVC, .original] {
+            if let run = eligible.first(where: { $0.plan == preferred }), run.throughput >= fastest.throughput * 0.94 {
+                return preferred
+            }
+        }
+        return fastest.plan
+    }
+}
+
 /// Encodes exactly one side. Each serial encoder queue calls VideoToolbox
 /// independently. Pixel buffers are immutable once admitted and live until
 /// encode returns. VideoToolbox retains any surfaces it still needs.
@@ -11,6 +92,10 @@ final class RealtimeEncoder {
     private let step: CMTime
     let pool: CVPixelBufferPool
     let speedHint: Bool
+    let peakHint: Bool
+    let plan: EncoderPlan
+    private let forceInterval: Int
+    private var submitted = 0
     let hardwareConfirmed: Bool
 
     static func preferred(_ profile: CaptureProfile) -> Bool {
@@ -19,10 +104,15 @@ final class RealtimeEncoder {
 
     /// Use the same dimensions, pixel layout, codec and rate for preflight
     /// and for the live compression sessions. No software fallback on device.
-    init(_ profile: CaptureProfile, side: VideoSide, direct: Bool) throws {
+    init(_ profile: CaptureProfile, side: VideoSide, direct: Bool, strategy: EncoderPlan? = nil) throws {
         let size = side.size(for: profile)
         let mode = profile[side]
-        let codec = MovieChannel.codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let calibrated = direct && Self.preferred(profile)
+        let plan = strategy ?? (calibrated ? EncoderPlan.selected(for: profile) : .original)
+        self.plan = plan
+        forceInterval = plan.lowLatency ? mode.fps * 2 : 0
+        let codec = calibrated ? plan.codec(side) :
+            (MovieChannel.codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264)
         worker = DispatchQueue(label: "appcam.video." + side.rawValue, qos: .userInitiated)
         step = CMTime(value: 1, timescale: CMTimeScale(mode.fps))
         let attributes: [String: Any] = [
@@ -42,6 +132,7 @@ final class RealtimeEncoder {
         guard #available(iOS 17.4, *) else { throw unavailable }
         spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] = true
         #endif
+        if plan.lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true }
         var candidate: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault,
             width: Int32(size.width), height: Int32(size.height), codecType: codec,
@@ -57,11 +148,17 @@ final class RealtimeEncoder {
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
             kVTCompressionPropertyKey_MaxKeyFrameInterval as String: mode.fps * 2
         ]
+        if plan.lowLatency {
+            settings.removeValue(forKey: kVTCompressionPropertyKey_MaxKeyFrameInterval as String)
+        }
         if profile.log { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
         guard VTSessionSetProperties(candidate, propertyDictionary: settings as CFDictionary) == noErr else {
             throw unavailable
         }
-        // Keep the 60 FPS path responsive without requesting an infinite GOP.
+        if #available(iOS 18.0, *), direct && plan != .original {
+            peakHint = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
+                                            value: mode.fps as CFNumber) == noErr
+        } else { peakHint = false }
         // Optional hints must not make an otherwise valid codec unavailable.
         speedHint = direct && VTSessionSetProperty(candidate,
             key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue) == noErr
@@ -94,9 +191,12 @@ final class RealtimeEncoder {
     /// The caller serializes the pair and never writes an orphaned P-frame.
     func encode(_ image: CVPixelBuffer, pts: CMTime, completion: @escaping (CMSampleBuffer?) -> Void) {
         worker.async { [self] in
+            let force = forceInterval > 0 && submitted % forceInterval == 0
+            submitted += 1
+            let options = force ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
             var flags = VTEncodeInfoFlags()
             let status = VTCompressionSessionEncodeFrame(session, imageBuffer: image,
-                presentationTimeStamp: pts, duration: step, frameProperties: nil, infoFlagsOut: &flags) {
+                presentationTimeStamp: pts, duration: step, frameProperties: options, infoFlagsOut: &flags) {
                 status, flags, sample in
                 guard status == noErr, !flags.contains(.frameDropped), let sample,
                       CMSampleBufferDataIsReady(sample), CMSampleBufferGetNumSamples(sample) == 1,
