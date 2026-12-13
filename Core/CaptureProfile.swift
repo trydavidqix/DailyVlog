@@ -10,13 +10,14 @@ enum Resolution: Int, CaseIterable, Codable, Hashable, Identifiable, Comparable,
 }
 
 enum EncodingQuality: Int, Codable, CaseIterable, Identifiable, Sendable {
-    case eco, standard, high
+    case eco, standard, high, proResLT
     var id: Int { rawValue }
     var title: String {
         switch self {
         case .eco: return "Eco"
         case .standard: return "Normal"
         case .high: return "Alta"
+        case .proResLT: return "ProRes LT"
         }
     }
 }
@@ -31,6 +32,7 @@ struct OutputMode: Codable, Hashable, Sendable, Identifiable {
         let baseline = resolution == .uhd ? (fps > 30 ? 60 : 38) : (fps > 30 ? 22 : 12)
         switch quality {
         case .standard: return baseline * 1_000_000
+        case .proResLT: return resolution == .uhd ? 60_000_000 : 204_000_000
         case .high: return baseline * 1_350_000
         case .eco: return baseline * 1_000_000 * 2 / 3
         }
@@ -58,6 +60,7 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     static let uhd30 = Self(.uhd, 30, .uhd, 30)
     static let uhd60 = Self(.uhd, 60, .uhd, 60)
     static let mixed30 = Self(.uhd, 30, .hd, 30)
+    static let mixedPro = Self(.uhd, 60, .hd, 60, quality: .proResLT)
     static let economy = Self(.hd, 30, .hd, 30, quality: .eco)
     static let rates = [24, 25, 30, 50, 60]
     // 0.1.0 receipts used integer enum values 0...4, in this order.
@@ -87,7 +90,8 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var fps: Int { max(horizontal.fps, vertical.fps) }
     var minimumFPS: Int { min(horizontal.fps, vertical.fps) }
     var isExact: Bool {
-        Self.rates.contains(horizontal.fps) && Self.rates.contains(vertical.fps) && fps % minimumFPS == 0
+        if quality == .proResLT { return self == .mixedPro }
+        return Self.rates.contains(horizontal.fps) && Self.rates.contains(vertical.fps) && fps % minimumFPS == 0
     }
     var isPAL: Bool { fps == 25 || fps == 50 }
     var isUHD: Bool { horizontal.resolution == .uhd || vertical.resolution == .uhd }
@@ -105,7 +109,7 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
             for v in Resolution.allCases {
                 for a in rates {
                     for b in rates where max(a, b) % min(a, b) == 0 {
-                        for q in EncodingQuality.allCases {
+                        for q in EncodingQuality.allCases where q != .proResLT {
                             modes.append(Self(h, a, v, b, quality: q, log: log))
                         }
                     }
@@ -138,6 +142,13 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
 
     func nextLower(in supported: [Self]) -> Self? {
         let feasible = supported.filter { $0 != self && $0.fits(under: self) }
+        if quality == .proResLT {
+            // These profiles have actually run at sustained rates. Avoid
+            // retrying a saturated HEVC pair at the same sensor frequency.
+            for fallback in [CaptureProfile(.uhd, 50, .hd, 50), .mixed30, .hd30] {
+                if feasible.contains(fallback) { return fallback }
+            }
+        }
         // Prefer a cheaper second stream before compromising the primary one.
         if horizontal.resolution == .uhd && vertical.resolution == .uhd {
             var mixed = self

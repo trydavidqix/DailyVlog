@@ -11,7 +11,8 @@ struct AppCamApp: App {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
                 ProcessInfo.processInfo.arguments.contains("-AppCamTesting") {
                 Color.black
-            } else if ProcessInfo.processInfo.arguments.contains("-AppCamCompressionCheck") {
+            } else if ProcessInfo.processInfo.arguments.contains("-AppCamCompressionCheck") ||
+                        ProcessInfo.processInfo.arguments.contains("-AppCamProCheck") {
                 CompressionScreen().preferredColorScheme(.dark)
             } else if ProcessInfo.processInfo.arguments.contains("-AppCamCameraCheck") {
                 TrialScreen().preferredColorScheme(.dark)

@@ -115,6 +115,13 @@ actor SegmentStore {
                     throw RecordingError.storage("Pista de vídeo inválida.")
                 }
                 let size = try await video.load(.naturalSize)
+                if original.profile == .mixedPro {
+                    let descriptions = try await video.load(.formatDescriptions)
+                    let codec = side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422LT
+                    if !descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == codec }) {
+                        result.note("O codec do perfil ProRes LT não foi confirmado em \(side.ratio).")
+                    }
+                }
                 if #available(iOS 17.2, *), original.profile?.log == true {
                     let descriptions = try await video.load(.formatDescriptions)
                     let verified = descriptions.contains { description in

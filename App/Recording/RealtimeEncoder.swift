@@ -5,11 +5,15 @@ import VideoToolbox
 /// both hardware encoders. Long GOP modes request periodic keyframes explicitly.
 enum EncoderPlan: String, Codable, CaseIterable, Sendable {
     case original, hevcPeak, hevcAVC, avcHEVC, avcPeak, lowHEVC, lowAVC
+    case hevcLT, hevcLT422
+
+    var proRes: Bool { self == .hevcLT || self == .hevcLT422 }
 
     var lowLatency: Bool { self == .lowAVC || self == .lowHEVC }
 
     func codec(_ side: VideoSide) -> CMVideoCodecType {
         switch self {
+        case .hevcLT, .hevcLT422: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422LT
         case .hevcAVC: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         case .avcHEVC: return side == .horizontal ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
         case .avcPeak, .lowAVC: return kCMVideoCodecType_H264
@@ -18,6 +22,7 @@ enum EncoderPlan: String, Codable, CaseIterable, Sendable {
     }
 
     static func selected(for p: CaptureProfile) -> Self {
+        if p == .mixedPro { return EncoderSurvey.load(pro: true)?.proPlan ?? .hevcLT422 }
         guard p.horizontal.resolution == .uhd && p.minimumFPS == 60 &&
                 p.quality == .standard && !p.log else { return .hevcPeak }
         return EncoderSurvey.load()?.choice(dual: p.vertical.resolution == .uhd) ?? .hevcPeak
@@ -37,6 +42,7 @@ struct EncoderRun: Codable, Sendable {
     var seconds = 0.0
     var workSeconds = 0.0
     var thermal = 0
+    var paced: Bool?
     var throughput: Double {
         guard seconds > 0 else { return 0 }
         return Double(solo ? framesH : min(framesH, framesV)) / seconds
@@ -45,21 +51,36 @@ struct EncoderRun: Codable, Sendable {
 
 struct EncoderSurvey: Codable, Sendable {
     static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Compression.json") }
+    static var proURL: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Compression-Pro.json") }
     var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     var state = "ready"
     var runs = [EncoderRun]()
 
-    static func load() -> Self? {
-        guard let data = try? Data(contentsOf: url), let report = try? JSONDecoder().decode(Self.self, from: data),
+    static func load(pro: Bool = false) -> Self? {
+        guard let data = try? Data(contentsOf: pro ? proURL : url),
+              let report = try? JSONDecoder().decode(Self.self, from: data),
               report.state == "done", let build = report.build,
-              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return nil }
+              let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              build == current || (!pro && current == "7" && build == "6") else { return nil }
         return report
+    }
+
+    /// The optional LT mode must pass both throughput and real-time pacing.
+    /// No unseen load is inferred from this short capacity check.
+    var proPlan: EncoderPlan? {
+        let good = runs.filter { $0.plan.proRes && !$0.dual && !$0.solo && $0.hardware &&
+            $0.status == "complete" && $0.framesH == 120 && $0.framesV == 120 && $0.thermal < 2 }
+        return good.filter { run in
+            run.paced == false && run.throughput >= 66 && good.contains {
+                $0.paced == true && $0.plan == run.plan && $0.seconds <= 2.08
+            }
+        }.max { $0.throughput < $1.throughput }?.plan
     }
 
     var overloaded: Set<String> {
         var labels = Set<String>()
         for dual in [false, true] {
-            let comparable = runs.filter { !$0.solo && $0.dual == dual && $0.hardware &&
+            let comparable = runs.filter { !$0.plan.proRes && !$0.solo && $0.dual == dual && $0.hardware &&
                 $0.status == "complete" && $0.thermal < 2 && $0.framesH == $0.framesV }
             if comparable.count >= 2 && choice(dual: dual) == nil {
                 labels.insert(CaptureProfile(.uhd, 60, dual ? .uhd : .hd, 60).label)
@@ -69,7 +90,7 @@ struct EncoderSurvey: Codable, Sendable {
     }
 
     func choice(dual: Bool) -> EncoderPlan? {
-        let eligible = runs.filter { !$0.solo && $0.dual == dual && $0.hardware && $0.status == "complete" &&
+        let eligible = runs.filter { !$0.plan.proRes && !$0.solo && $0.dual == dual && $0.hardware && $0.status == "complete" &&
             $0.thermal < 2 && $0.framesH == $0.framesV && $0.throughput >= 60 }
         guard let fastest = eligible.max(by: { $0.throughput < $1.throughput }) else { return nil }
         // Keep HEVC on the main file and a normal GOP when performance is similar.
@@ -94,6 +115,7 @@ final class RealtimeEncoder {
     let speedHint: Bool
     let peakHint: Bool
     let plan: EncoderPlan
+    let pixelType: OSType
     private let forceInterval: Int
     private var submitted = 0
     let hardwareConfirmed: Bool
@@ -113,12 +135,15 @@ final class RealtimeEncoder {
         forceInterval = plan.lowLatency ? mode.fps * 2 : 0
         let codec = calibrated ? plan.codec(side) :
             (MovieChannel.codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264)
+        let isLT = codec == kCMVideoCodecType_AppleProRes422LT
+        pixelType = isLT && plan == .hevcLT422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :
+            MovieChannel.pixelType(for: profile)
         worker = DispatchQueue(label: "appcam.video." + side.rawValue, qos: .userInitiated)
         step = CMTime(value: 1, timescale: CMTimeScale(mode.fps))
         let attributes: [String: Any] = [
             kCVPixelBufferWidthKey as String: Int(size.width),
             kCVPixelBufferHeightKey as String: Int(size.height),
-            kCVPixelBufferPixelFormatTypeKey as String: MovieChannel.pixelType(for: profile),
+            kCVPixelBufferPixelFormatTypeKey as String: pixelType,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
         ]
@@ -152,8 +177,15 @@ final class RealtimeEncoder {
             settings.removeValue(forKey: kVTCompressionPropertyKey_MaxKeyFrameInterval as String)
         }
         if profile.log { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
-        guard VTSessionSetProperties(candidate, propertyDictionary: settings as CFDictionary) == noErr else {
-            throw unavailable
+        if isLT {
+            // ProRes is intra-frame, with its own variable rate. AVC/HEVC
+            // inter-frame keys and the user's HEVC bitrate don't apply.
+            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: mode.fps as CFNumber)
+        } else {
+            guard VTSessionSetProperties(candidate, propertyDictionary: settings as CFDictionary) == noErr else {
+                throw unavailable
+            }
         }
         if #available(iOS 18.0, *), direct && plan != .original {
             peakHint = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
@@ -163,7 +195,9 @@ final class RealtimeEncoder {
         speedHint = direct && VTSessionSetProperty(candidate,
             key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue) == noErr
         if direct {
-            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 3 as CFNumber)
+            if !isLT {
+                _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 3 as CFNumber)
+            }
             _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_ColorPrimaries,
                                      value: kCVImageBufferColorPrimaries_ITU_R_709_2)
             _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_TransferFunction,
@@ -181,6 +215,7 @@ final class RealtimeEncoder {
                                          allocator: kCFAllocatorDefault, valueOut: &value)
         hardwareConfirmed = read == noErr && (value?.takeRetainedValue() as? Bool) == true
         #endif
+        if plan.proRes && !hardwareConfirmed { throw unavailable }
         session = candidate
         keep = true
     }

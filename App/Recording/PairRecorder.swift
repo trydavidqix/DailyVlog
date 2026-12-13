@@ -170,7 +170,7 @@ final class PairRecorder {
             // Direct hand-off for an unmodified native landscape plane. Otherwise
             // use the writer's pool and a single pass per Y / CbCr plane.
             let native = source.rotation == .up && source.size == target
-                && CVPixelBufferGetPixelFormatType(source.pixel) == MovieChannel.pixelType(for: profile)
+                && channel.accepts(source.pixel, profile: profile)
             if native {
                 if profile.log && !PlaneRenderer.hasLog(source.pixel) {
                     throw RecordingError.camera("O sinal Apple Log não foi confirmado pela câmara.")

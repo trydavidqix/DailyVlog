@@ -474,7 +474,18 @@ private struct OutputSettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                if video && !presets.isEmpty {
+                if video && choices.contains(.mixedPro) {
+                    Section {
+                        Toggle("60 FPS · vertical ProRes LT", isOn: Binding(get: { draft == .mixedPro }, set: { enabled in
+                            if enabled { draft = .mixedPro }
+                            else if choices.contains(.mixed30) { draft = .mixed30 }
+                            else if let safe = choices.first(where: { !$0.log && $0.quality == .standard }) { draft = safe }
+                        }))
+                    } footer: {
+                        Text("Horizontal 4K HEVC e vertical 1080p ProRes 422 LT. Cerca de 2 GB/min para o par na app. A cópia para Fotos pode duplicar o espaço. A fonte SDR mantém o detalhe de 8 bits.")
+                    }
+                }
+                if video && !presets.isEmpty && draft != .mixedPro {
                     Section("Atalhos · 4K horizontal + 1080p vertical") {
                         HStack(spacing: 10) {
                             ForEach(presets) { p in
@@ -487,9 +498,18 @@ private struct OutputSettings: View {
                         }.buttonStyle(.plain)
                     }
                 }
-                field(.horizontal)
-                field(.vertical)
-                if video {
+                if draft != .mixedPro {
+                    field(.horizontal)
+                    field(.vertical)
+                }
+                if video && draft == .mixedPro {
+                    Section("Perfil de grande volume") {
+                        LabeledContent("Horizontal", value: "3840 × 2160 · 60 FPS")
+                        LabeledContent("Vertical", value: "1080 × 1920 · 60 FPS")
+                        Text("A gravação continua num perfil mais leve se a pressão ou as perdas aumentarem.")
+                            .font(.footnote)
+                    }
+                } else if video {
                     Section {
                         if palSwitch != nil {
                             Toggle("PAL · 25 / 50 FPS", isOn: Binding(get: { draft.isPAL }, set: { _ in
@@ -502,6 +522,7 @@ private struct OutputSettings: View {
                             if choices.contains(p) { draft = p }
                         })) {
                             ForEach(EncodingQuality.allCases.filter { q in
+                                guard q != .proResLT else { return false }
                                 var p = draft
                                 p.quality = q
                                 return choices.contains(p)
@@ -523,8 +544,8 @@ private struct OutputSettings: View {
                     }
                     Section {
                         Text("Os perfis dependem das câmaras e da pressão do sistema. Em caso de sobrecarga, a gravação continua noutro par de ficheiros, com uma pausa possível.")
-                        if !draft.log && draft.quality != .eco && !model.state.capabilities.unstableProfiles.isEmpty {
-                            Text("Desempenho insuficiente nas medições deste iPhone. Perfis retirados em Normal e Alta")
+                        if !draft.log && !model.state.capabilities.unstableProfiles.isEmpty {
+                            Text("Desempenho insuficiente nas medições deste iPhone. Perfis SDR retirados")
                             ForEach(model.state.capabilities.unstableProfiles, id: \.self) { name in
                                 Text(name).font(.footnote).foregroundStyle(Palette.gold)
                             }

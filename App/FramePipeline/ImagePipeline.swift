@@ -125,8 +125,9 @@ final class PlaneRenderer {
         // before mapping to the 4:2:0 output. Normalized sampling averages rows.
         const float2 input = float2(src.get_width(), float(src.get_height()) * (flags.w == 2 ? 0.5f : 1.0f));
         const float2 oriented = (flags.x & 1) != 0 ? input.yx : input;
-        const float2 ratios = oriented / outSize;
-        const float2 uv = ((float2(p) + 0.5f) - outSize * 0.5f)
+        const float2 display = flags.w == 4 ? outSize * float2(1.0f, 0.5f) : outSize;
+        const float2 ratios = oriented / display;
+        const float2 uv = ((float2(p) + 0.5f) / outSize - 0.5f) * display
                         * min(ratios.x, ratios.y) / oriented + 0.5f;
         float2 t = uv;
         if (flags.x == 1) t = float2(uv.y, 1.0f - uv.x);
@@ -147,7 +148,8 @@ final class PlaneRenderer {
                              : ((v - 128.0f / 255.0f) * 224.0f + 128.0f) / 255.0f;
         }
         // P010 stores ten significant bits in the high bits of each 16-bit word.
-        if (flags.w != 0) v = round(v * (65535.0f / 64.0f)) * (64.0f / 65535.0f);
+        if (flags.w >= 3) v = round(v * 1020.0f) * (64.0f / 65535.0f);
+        else if (flags.w != 0) v = round(v * (65535.0f / 64.0f)) * (64.0f / 65535.0f);
         dst.write(v, p);
     }
     """
@@ -219,10 +221,11 @@ final class PlaneRenderer {
             for (frame, output) in work {
                 let input = frame.pixel
                 let full = CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                let output422 = !log && CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
                 let chroma422 = log && CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
                 let expected = log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 guard CVPixelBufferGetPlaneCount(input) == 2, CVPixelBufferGetPlaneCount(output) == 2,
-                      CVPixelBufferGetPixelFormatType(output) == expected,
+                      CVPixelBufferGetPixelFormatType(output) == expected || output422,
                       CVPixelBufferGetPixelFormatType(input) == expected || chroma422 || (full && !log) else {
                     throw RecordingError.camera("A câmara mudou o formato de cor.")
                 }
@@ -231,9 +234,11 @@ final class PlaneRenderer {
                     let format: MTLPixelFormat = log ? (plane == 0 ? .r16Unorm : .rg16Unorm) :
                         (plane == 0 ? .r8Unorm : .rg8Unorm)
                     let src = try texture(input, plane: plane, format: format, keep: &keep)
-                    let dst = try texture(output, plane: plane, format: format, keep: &keep)
+                    let destinationFormat: MTLPixelFormat = output422 ? (plane == 0 ? .r16Unorm : .rg16Unorm) : format
+                    let dst = try texture(output, plane: plane, format: destinationFormat, keep: &keep)
+                    let layout: UInt32 = output422 ? (plane == 0 ? 3 : 4) : (chroma422 && plane == 1 ? 2 : (log ? 1 : 0))
                     var flags = SIMD4<UInt32>(UInt32(frame.rotation.rawValue / 90), full ? 1 : 0,
-                                              UInt32(plane), chroma422 && plane == 1 ? 2 : (log ? 1 : 0))
+                                              UInt32(plane), layout)
                     encoder.setTexture(src, index: 0)
                     encoder.setTexture(dst, index: 1)
                     encoder.setBytes(&flags, length: MemoryLayout.size(ofValue: flags), index: 0)

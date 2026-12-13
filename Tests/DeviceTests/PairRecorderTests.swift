@@ -433,6 +433,59 @@ extension PairRecorderTests {
         }
     }
 
+    func testLTNeedsHeadroomAndASeparatePacedResult() {
+        var survey = EncoderSurvey()
+        var fast = EncoderRun(plan: .hevcLT422, dual: false, status: "complete", hardware: true,
+                              framesH: 120, framesV: 120, seconds: 1.65, paced: false)
+        var paced = fast
+        paced.paced = true
+        paced.seconds = 2.01
+        survey.runs = [fast]
+        XCTAssertNil(survey.proPlan)
+        survey.runs.append(paced)
+        XCTAssertEqual(survey.proPlan, .hevcLT422)
+        XCTAssertNil(survey.choice(dual: false))
+        fast.seconds = 1.95
+        survey.runs = [fast, paced]
+        XCTAssertNil(survey.proPlan)
+        fast.seconds = 1.45
+        paced.hardware = false
+        survey.runs = [fast, paced]
+        XCTAssertNil(survey.proPlan)
+        XCTAssertEqual(EncoderPlan.hevcLT422.codec(.vertical), kCMVideoCodecType_AppleProRes422LT)
+        XCTAssertEqual(MovieChannel.codec(.mixedPro, side: .horizontal), .hevc)
+        XCTAssertNil(MovieChannel.settings(.mixedPro, side: .vertical)[AVVideoCompressionPropertiesKey])
+    }
+
+    func testMetalConvertsSDRTo422WithoutChangingVideoRange() async throws {
+        let renderer = try makeRenderer()
+        let planes = try XCTUnwrap(renderer.planes)
+        let source = try surface(192, 108)
+        try fill(source)
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                                    kCVPixelBufferMetalCompatibilityKey as String: true]
+        var pixel: CVPixelBuffer?
+        let code = CVPixelBufferCreate(kCFAllocatorDefault, 108, 192, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                                       attrs as CFDictionary, &pixel)
+        XCTAssertEqual(code, kCVReturnSuccess)
+        let dst = try XCTUnwrap(pixel)
+        let done = expectation(description: "SDR 4:2:0 to 4:2:2")
+        try planes.submit([(SensorFrame(pixel: source, pts: .zero, rotation: .right), dst)], log: false) { ok in
+            XCTAssertTrue(ok)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertFalse(PlaneRenderer.hasLog(dst))
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(dst, .readOnly), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let y = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(dst, 0)).assumingMemoryBound(to: UInt16.self)
+        let uv = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(dst, 1)).assumingMemoryBound(to: UInt16.self)
+        XCTAssertEqual(Int(y[18] >> 6), 150 * 4, accuracy: 1)
+        XCTAssertEqual(Int(y[90] >> 6), 40 * 4, accuracy: 1)
+        XCTAssertEqual(Int(uv[23] >> 6), 128 * 4, accuracy: 1)
+        XCTAssertEqual(CVPixelBufferGetHeightOfPlane(dst, 1), 192)
+    }
+
     func testCalibrationRejectsSoftwarePartialAndOverheatedRuns() {
         var survey = EncoderSurvey()
         func record(_ plan: EncoderPlan, _ seconds: Double) -> EncoderRun {

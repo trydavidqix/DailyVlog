@@ -36,7 +36,8 @@ final class MovieChannel: RecordingSink {
     private var closing = false
 
     static func codec(_ profile: CaptureProfile, side: VideoSide) -> AVVideoCodecType {
-        profile.log || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
+        if profile == .mixedPro && side == .vertical { return .proRes422LT }
+        return profile.log || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
     }
 
     static func settings(_ profile: CaptureProfile, side: VideoSide) -> [String: Any] {
@@ -56,6 +57,7 @@ final class MovieChannel: RecordingSink {
             AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
             AVVideoCompressionPropertiesKey: compression
         ]
+        if profile == .mixedPro && side == .vertical { result.removeValue(forKey: AVVideoCompressionPropertiesKey) }
         // Log inherits the original 10-bit Apple Log/BT.2020 attachments.
         if !profile.log {
             result[AVVideoColorPropertiesKey] = [
@@ -98,7 +100,7 @@ final class MovieChannel: RecordingSink {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         self.writer = writer
         let output = Self.settings(profile, side: side)
-        guard writer.canApply(outputSettings: output, forMediaType: .video) else {
+        guard compressed || writer.canApply(outputSettings: output, forMediaType: .video) else {
             throw RecordingError.capacity("O formato \(side.ratio) não é suportado pelo gravador.")
         }
         let audioOutput = microphone.settings
@@ -129,6 +131,10 @@ final class MovieChannel: RecordingSink {
         writer.shouldOptimizeForNetworkUse = false
         // Leave recoverable fragments on disk if the app or the camera is interrupted.
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+    }
+
+    func accepts(_ image: CVPixelBuffer, profile: CaptureProfile) -> Bool {
+        CVPixelBufferGetPixelFormatType(image) == (encoder?.pixelType ?? Self.pixelType(for: profile))
     }
 
     private func failure(_ text: String, audio: Bool = false) -> RecordingError {

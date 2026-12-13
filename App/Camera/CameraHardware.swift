@@ -177,12 +177,17 @@ final class CameraHardware {
         let restricted = route == .rear && kind == .video ? TrialReport.restrictedModes() : []
         caps.unstableProfiles = restricted.sorted()
         func excluded(_ p: CaptureProfile) -> Bool {
-            guard !p.log, p.quality != .eco, !restricted.isEmpty else { return false }
+            if p.quality == .proResLT { return restricted.contains(p.label) }
+            guard !p.log, !restricted.isEmpty else { return false }
             var normal = p
             normal.quality = .standard
             return restricted.contains(normal.label)
         }
-        let modes = CaptureProfile.choices(log: requested.log).filter { p in
+        var candidates = CaptureProfile.choices(log: requested.log)
+        if !requested.log && kind == .video && route == .rear && EncoderSurvey.load(pro: true)?.proPlan != nil {
+            candidates.append(.mixedPro)
+        }
+        let modes = candidates.filter { p in
             if excluded(p) { return false }
             if kind == .photo && (p.fps != 30 || p.minimumFPS != 30 || p.quality != .standard) { return false }
             let key = FormatKey(p, multi: multi)
@@ -194,6 +199,7 @@ final class CameraHardware {
                 if formats.count == devices.count { formatTable[key] = formats }
             }
             guard formatTable[key] != nil else { return false }
+            if p == .mixedPro { return true } // The measured VT path writes compressed MOV samples.
             return kind == .photo || VideoSide.allCases.allSatisfy { side in
                 let identifier = side.id + p[side].id + String(p.quality.rawValue)
                 if let cached = encoderTable[identifier] { return cached }

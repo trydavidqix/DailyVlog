@@ -34,6 +34,7 @@ struct TrialTrack: Codable, Sendable {
     let endDeltaMs: Double
     let maxFrameGapMs: Double
     let timestampsIncrease: Bool
+    var codec: UInt32?
 }
 
 struct TrialResult: Codable, Sendable {
@@ -76,16 +77,22 @@ struct TrialReport: Codable {
     var native2x = false
 
     static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Check.json") }
+    static var proURL: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Pro-Check.json") }
 
     /// The report applies only to the same build and primary rear camera.
     /// A new check starts with an empty report so it can remeasure all profiles.
     static func restrictedModes() -> Set<String> {
         let limits = EncoderSurvey.load()?.overloaded ?? []
-        guard let data = try? Data(contentsOf: url),
-              let report = try? JSONDecoder().decode(Self.self, from: data),
-              report.state == "done", let build = report.build,
-              build == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return limits }
-        return limits.union(report.results.filter(\.sustainedOverload).map(\.profile))
+        var all = limits
+        for location in [url, proURL] {
+            guard let data = try? Data(contentsOf: location),
+                  let report = try? JSONDecoder().decode(Self.self, from: data),
+                  report.state == "done", let build = report.build,
+                  let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                  build == current || (current == "7" && build == "6" && location == url) else { continue }
+            all.formUnion(report.results.filter(\.sustainedOverload).map(\.profile))
+        }
+        return all
     }
 }
 
@@ -120,6 +127,13 @@ final class TrialSession: @unchecked Sendable {
         let videoTime = try await v.load(.timeRange)
         let audioTime = try await audio[0].load(.timeRange)
         let size = try await v.load(.naturalSize)
+        let descriptions = try await v.load(.formatDescriptions)
+        guard let format = descriptions.first else { throw RecordingError.storage("Vídeo sem formato.") }
+        let codec = CMFormatDescriptionGetMediaSubType(format)
+        let audioDescriptions = try await audio[0].load(.formatDescriptions)
+        guard audioDescriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC }) else {
+            throw RecordingError.audio("Pista AAC em falta.")
+        }
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: v, outputSettings: nil)
         out.alwaysCopiesSampleData = false
@@ -149,7 +163,7 @@ final class TrialSession: @unchecked Sendable {
             fps: Double(frames) / seconds, seconds: seconds,
             startDeltaMs: 1000 * CMTimeSubtract(audioTime.start, videoTime.start).seconds,
             endDeltaMs: 1000 * CMTimeSubtract(audioTime.end, videoTime.end).seconds,
-            maxFrameGapMs: 1000 * maximum, timestampsIncrease: ordered)
+            maxFrameGapMs: 1000 * maximum, timestampsIncrease: ordered, codec: codec)
     }
 
     func inspect(_ original: Segment?, profile: CaptureProfile, conditions: Conditions, issue: Bool) async -> TrialResult {
@@ -179,7 +193,9 @@ final class TrialSession: @unchecked Sendable {
                     abs(v.fps / Double(profile.vertical.fps) - 1) <= 0.02
                 let dimensions = Size2(Double(h.width), Double(h.height)) == VideoSide.horizontal.size(for: profile) &&
                     Size2(Double(v.width), Double(v.height)) == VideoSide.vertical.size(for: profile)
-                result.status = aligned && rate && dimensions && original.issues.isEmpty && original.lossCount == 0 &&
+                let codecs = profile != .mixedPro ||
+                    (h.codec == kCMVideoCodecType_HEVC && v.codec == kCMVideoCodecType_AppleProRes422LT)
+                result.status = aligned && rate && dimensions && codecs && original.issues.isEmpty && original.lossCount == 0 &&
                     result.sensorIntervalsMissing == 0 ? "passed" : "review"
             }
         }
@@ -196,6 +212,7 @@ private final class TrialCoordinator: ObservableObject {
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
     let profiles: [CaptureProfile] = {
+        if ProcessInfo.processInfo.arguments.contains("-AppCamProVideo") { return [.mixedPro] }
         let fast = [CaptureProfile(.uhd, 60, .hd, 60), CaptureProfile.uhd60]
         if ProcessInfo.processInfo.arguments.contains("-AppCamFastOnly") { return fast }
         return [.mixed30, CaptureProfile(.uhd, 50, .hd, 50)] + fast
@@ -246,7 +263,8 @@ private final class TrialCoordinator: ObservableObject {
     private func write() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(report).write(to: TrialReport.url, options: [.atomic, .completeFileProtection])
+        let url = profiles == [.mixedPro] ? TrialReport.proURL : TrialReport.url
+        try? encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
     }
 
     private func receive(_ state: CameraState) {
@@ -374,7 +392,9 @@ struct TrialScreen: View {
                     Button("Abrir AppCam") { leave = true }.buttonStyle(.borderedProminent)
                 } else {
                     Text("Posiciona o iPhone na horizontal, com a câmara traseira virada para uma cena sem dados pessoais.")
-                    Text("Ao iniciar, a câmara e o microfone captam até \(model.profiles.count) pares de vídeos de 10 segundos. Os ficheiros temporários são apagados após a medição. Só ficam as métricas. Nada é enviado para Fotos.")
+                    Text(model.profiles == [.mixedPro]
+                         ? "Um par de vídeos de até 10 segundos com câmara e microfone. Horizontal HEVC e vertical ProRes LT. O AppCam apaga os dois vídeos temporários. Só ficam as métricas."
+                         : "Ao iniciar, a câmara e o microfone captam até \(model.profiles.count) pares de vídeos de 10 segundos. Os ficheiros temporários são apagados após a medição. Só ficam as métricas. Nada é enviado para Fotos.")
                         .font(.subheadline).foregroundStyle(Palette.secondary)
                     Button("Iniciar teste local") { model.start() }.buttonStyle(.borderedProminent).tint(Palette.mint)
                         .foregroundStyle(.black)

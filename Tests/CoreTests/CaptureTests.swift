@@ -6,6 +6,21 @@ import XCTest
 #endif
 
 final class CaptureTests: XCTestCase {
+    func testHighVolumeModeIsExplicitAndIncludesBothCopiesInStorage() throws {
+        let pro = CaptureProfile.mixedPro
+        XCTAssertTrue(pro.isExact)
+        XCTAssertFalse(CaptureProfile(.uhd, 60, .uhd, 60, quality: .proResLT).isExact)
+        XCTAssertFalse(CaptureProfile(.uhd, 60, .hd, 60, quality: .proResLT, log: true).isExact)
+        XCTAssertFalse(CaptureProfile.choices(log: false).contains(pro))
+        XCTAssertEqual(pro.totalBitRate, 264_000_000)
+        XCTAssertGreaterThan(StorageBudget(profile: pro).minimum, 2_800_000_000)
+        let data = try JSONEncoder().encode(pro)
+        XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: data), pro)
+        let mixed50 = CaptureProfile(.uhd, 50, .hd, 50)
+        XCTAssertEqual(pro.nextLower(in: [pro, mixed50, .mixed30, .hd60]), mixed50)
+        XCTAssertFalse(pro.fits(under: .uhd60))
+    }
+
     func testIndependentOutputsAndExactRateDivisors() throws {
         for profile in CaptureProfile.choices(log: false) {
             XCTAssertTrue(profile.isExact)
