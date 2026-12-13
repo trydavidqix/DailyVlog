@@ -83,7 +83,7 @@ struct CameraScreen: View {
     private var header: some View {
         HStack(spacing: 6) {
             Button { model.infoOpen = true } label: { CameraMark().frame(width: 40, height: 44) }
-                .disabled(state.phase.isBusy).accessibilityLabel("AppCam, informações e licenças")
+                .disabled(state.phase.isBusy).accessibilityLabel("Daily Vlog, informações e licenças")
             Spacer(minLength: 0)
             Button { qualityOpen = true } label: {
                 HStack(spacing: 9) {

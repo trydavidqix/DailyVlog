@@ -1,4 +1,4 @@
-AppCam · Licenças e atribuições de terceiros
+Daily Vlog · Licenças e atribuições de terceiros
 
 Partes do código foram adaptadas para uma câmara, dois formatos e dois ficheiros.
 

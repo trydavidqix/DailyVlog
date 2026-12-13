@@ -7,7 +7,7 @@
 [![Swift](https://img.shields.io/badge/Swift-native-F05138.svg)](https://www.swift.org/)
 [![Status: active development](https://img.shields.io/badge/status-active%20development-0e8a16.svg)](Docs/V0.2.0.md)
 
-Daily Vlog (formerly AppCam) is a native iOS camera project designed for content creators who want to capture horizontal and vertical videos simultaneously, without recording or editing the same content twice.
+Daily Vlog is a native iOS camera project designed for content creators who want to capture horizontal and vertical videos simultaneously, without recording or editing the same content twice.
 
 Built with Swift, SwiftUI, AVFoundation, Metal and VideoToolbox.
 
@@ -91,14 +91,14 @@ See the [version 0.2.0 test and performance notes](Docs/V0.2.0.md) and [validati
 Requirements: a Mac with a compatible Xcode installation, an Apple development account for signing, and an iPhone running iOS 17 or later for physical-camera testing.
 
 ```bash
-git clone https://github.com/trydavidqix/AppCam.git
-cd AppCam
-open AppCam.xcodeproj
+git clone https://github.com/trydavidqix/AppCam.git DailyVlog
+cd DailyVlog
+open *.xcodeproj
 ```
 
-Select the **AppCam** scheme, configure your signing team in Xcode, connect your iPhone and run. Grant camera and microphone access and, if desired, permission to add recordings to Photos.
+Select the shared iOS application scheme, configure your signing team in Xcode, connect your iPhone and run. Grant camera and microphone access and, if desired, permission to add recordings to Photos.
 
-The existing project and scheme names remain AppCam for build compatibility. Existing installations must keep the original bundle identifier and signing team when updating in place.
+Existing installations must keep the original bundle identifier and signing team when updating in place.
 
 Start with horizontal 4K + vertical 1080p at 30 FPS, and select higher frame rates only when the device supports them. See [iOS build documentation](Docs/IOS-BUILD.md) and [implementation notes](Docs/IMPLEMENTATION.md).
 

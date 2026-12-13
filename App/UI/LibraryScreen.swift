@@ -263,7 +263,7 @@ struct CameraDetails: View {
                     NavigationLink("Licenças e atribuições") { NoticesView() }
                 }
             }
-            .navigationTitle("AppCam")
+            .navigationTitle("Daily Vlog")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { dismiss() } } }
         }
     }

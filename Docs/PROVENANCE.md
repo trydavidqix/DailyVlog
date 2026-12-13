@@ -1,6 +1,6 @@
 # Proveniência e licenças
 
-A integração seletiva foi autorizada pelo utilizador. Os trechos usados e as adaptações estão identificados abaixo. Os [textos de licença e avisos originais](../Resources/ThirdPartyNotices.txt) integram os recursos da aplicação e estão disponíveis em AppCam → Licenças e atribuições. Não foram importados projetos, binários, fluxos de distribuição ou dependências dos forks.
+A integração seletiva foi autorizada pelo utilizador. Os trechos usados e as adaptações estão identificados abaixo. Os [textos de licença e avisos originais](../Resources/ThirdPartyNotices.txt) integram os recursos da aplicação e estão disponíveis em Daily Vlog → Licenças e atribuições. Não foram importados projetos, binários, fluxos de distribuição ou dependências dos forks.
 
 ## Revisões fixadas
 
@@ -48,6 +48,6 @@ Cada ligação aponta para o SHA integral. A coluna de objeto mostra os doze pri
 
 ## Responsabilidades próprias
 
-A ligação das duas proporções à mesma amostra, a barreira de escrita conjunta, a sequência de redução de qualidade por partes, a interface de duas vistas e os testes de falhas com destinos simulados foram desenvolvidos para o AppCam. A geometria e a renderização continuam a usar os componentes selecionados do HorizonCamera. Não foram trazidos o fluxo MultiCam, a recolha de localização, filtros, servidores externos ou conteúdo gráfico das referências. O ícone e a identidade visual foram desenhados para esta aplicação.
+A ligação das duas proporções à mesma amostra, a barreira de escrita conjunta, a sequência de redução de qualidade por partes, a interface de duas vistas e os testes de falhas com destinos simulados foram desenvolvidos para o Daily Vlog. A geometria e a renderização continuam a usar os componentes selecionados do HorizonCamera. Não foram trazidos o fluxo MultiCam, a recolha de localização, filtros, servidores externos ou conteúdo gráfico das referências. O ícone e a identidade visual foram desenhados para esta aplicação.
 
 O [plano de validação](VALIDATION.md) indica quais as adaptações que ainda dependem de Xcode e do iPhone.

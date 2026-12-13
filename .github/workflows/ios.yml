@@ -1,5 +1,5 @@
-name: AppCam iOS
-run-name: AppCam iOS · ${{ inputs.task }} · ${{ github.run_number }}
+name: Daily Vlog iOS
+run-name: Daily Vlog iOS · ${{ inputs.task }} · ${{ github.run_number }}
 
 'on':
   workflow_dispatch:
