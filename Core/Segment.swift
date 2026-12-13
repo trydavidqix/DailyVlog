@@ -35,6 +35,14 @@ struct Segment: Codable, Identifiable, Sendable {
     var playable: [VideoSide] = []
     var duration = 0.0
     var pairs = 0
+    var horizontalFrames: Int?
+    var verticalFrames: Int?
+    var cameraMode: String?
+    var droppedByGPU: Int?
+    var droppedByEncoder: Int?
+    var sourceGaps: Int?
+    var effectiveVerticalFPS: Double { duration > 0 ? Double(verticalFrames ?? pairs) / duration : 0 }
+    var effectiveHorizontalFPS: Double { duration > 0 ? Double(horizontalFrames ?? pairs) / duration : 0 }
     var cameraLosses = 0
     var rejectedPairs = 0
     var discontinuity = false
@@ -50,7 +58,9 @@ struct Segment: Codable, Identifiable, Sendable {
         inspected && pairs > 0 && soundPackets > 0 && issues.isEmpty &&
         VideoSide.allCases.allSatisfy { written.contains($0) && playable.contains($0) }
     }
-    var lossCount: Int { cameraLosses + rejectedPairs }
+    // A delegate drop and a gap in input timestamps can describe the same frame.
+    var sensorLosses: Int { max(cameraLosses, sourceGaps ?? 0) }
+    var lossCount: Int { sensorLosses + rejectedPairs }
     var effectiveFPS: Double { duration > 0 ? Double(pairs) / duration : 0 }
 
     mutating func note(_ problem: String) {

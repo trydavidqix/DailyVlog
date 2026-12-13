@@ -9,9 +9,10 @@ struct TakeSequence {
     private(set) var previousSeconds: Double = 0
     private(set) var previousLosses = 0
     var orientation: SensorRotation
+    var secondaryOrientation: SensorRotation?
 
     mutating func requestLower(_ mode: CaptureProfile, current: CaptureProfile) {
-        guard mode < current, mode.fps <= current.fps, !stopRequested else { return }
+        guard mode < current, mode.fits(under: current), !stopRequested else { return }
         pending = min(pending ?? mode, mode)
     }
 

@@ -22,12 +22,14 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSMotionUsageDescription</key>
+	<string>O nível de horizonte usa a inclinação do iPhone apenas no visor.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>A AppCam usa a câmara para gravar a mesma cena em formato horizontal e vertical.</string>
+	<string>A AppCam usa uma ou duas câmaras para fotografar e gravar em formato horizontal e vertical.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>A AppCam grava o som do microfone em ambos os vídeos.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>A AppCam adiciona a Fotos apenas os vídeos que escolheres guardar.</string>
+	<string>A AppCam guarda automaticamente as duas fotos ou os dois vídeos de cada captura.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

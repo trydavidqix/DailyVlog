@@ -23,7 +23,12 @@ enum QualityPolicy {
         if lowSpace || load == .critical { return .stop }
         if load == .serious {
             // Prefer a lower sensor cost under heat, even when the encoders keep up.
-            guard let safe = supported.filter({ $0 <= .hd30 && $0 <= current }).min() else { return .stop }
+            guard let safe = supported.filter({
+                $0.fits(under: current) && !$0.isUHD && $0.fps <= 30 && $0.isPAL == current.isPAL
+            }).max(by: { a, b in
+                if a.quality != b.quality { return a.quality.rawValue > b.quality.rawValue }
+                return a < b
+            }) else { return .stop }
             if safe < current { return .reduce(safe) }
         }
         if overloaded {
@@ -71,7 +76,7 @@ struct StorageBudget {
 
     private var bytesPerSecond: Int64 {
         // Two video encoders, two AAC tracks (up to 192 kb/s each), 10% margin.
-        let bits = Int64(profile.bitRate + 192_000) * 2
+        let bits = Int64(profile.totalBitRate + 384_000)
         return (bits * 11 + 79) / 80
     }
 

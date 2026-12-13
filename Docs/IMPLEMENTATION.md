@@ -1,5 +1,8 @@
 # Implementação da gravação dupla
 
+> Registo histórico da versão 0.1.0. Para os controlos, formatos e validações atuais consulta [AppCam 0.2.0](V0.2.0.md).
+
+
 ## Âmbito
 
 O primeiro MVP usa uma única câmara traseira e microfone. Prioriza a lente grande angular física de 1× para evitar mudanças automáticas de lente. Não abre a câmara frontal. É um projeto autónomo. Todos os recursos e avisos necessários estão aqui. As referências externas podem permanecer fora do Mac que compila a aplicação.

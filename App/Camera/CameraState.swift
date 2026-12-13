@@ -1,16 +1,47 @@
 import Foundation
 
+enum CaptureKind: String, CaseIterable, Identifiable {
+    case photo = "Foto", video = "Vídeo"
+    var id: String { rawValue }
+}
+
+enum Lens: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case ultra, main, tele, front
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .ultra: return "Ultra grande angular"
+        case .main: return "Principal"
+        case .tele: return "Teleobjetiva"
+        case .front: return "Frontal"
+        }
+    }
+}
+
+struct CameraRoute: Hashable, Identifiable, Sendable {
+    var primary: Lens
+    var secondary: Lens?
+    var isMulti: Bool { secondary != nil }
+    var id: String { primary.rawValue + "-" + (secondary?.rawValue ?? "single") }
+    static let rear = Self(primary: .main)
+    var label: String {
+        if let secondary { return primary.name + " + " + secondary.name }
+        return primary.name
+    }
+}
+
 enum CameraPhase: Equatable {
-    case offline, configuring, ready, arming, recording, closing, adapting, checking, failed
+    case offline, configuring, ready, snapshot, arming, recording, closing, adapting, checking, failed
 
     var takesInput: Bool { self == .ready || self == .recording }
     var canStop: Bool { self == .arming || self == .recording || self == .adapting }
-    var isBusy: Bool { [.arming, .recording, .closing, .adapting, .checking].contains(self) }
+    var isBusy: Bool { [.snapshot, .arming, .recording, .closing, .adapting, .checking].contains(self) }
 
     var caption: String {
         switch self {
         case .offline: return "Câmara desligada"
         case .configuring: return "A preparar a câmara"
+        case .snapshot: return "A guardar as fotos"
         case .ready: return "Pronto"
         case .arming: return "A sincronizar"
         case .recording: return "A gravar"
@@ -24,7 +55,17 @@ enum CameraPhase: Equatable {
 
 struct CameraState {
     var phase: CameraPhase = .offline
-    var profile: CaptureProfile = .hd30
+    var profile: CaptureProfile = .mixed30
+    var route: CameraRoute = .rear
+    var kind: CaptureKind = .video
+    var horizontalFPS: Double = 0
+    var verticalFPS: Double = 0
+    var lossDetail: String?
+    var previewRate: Int {
+        if conditions.load >= .serious || profile.quality == .eco { return 12 }
+        if phase.isBusy && (profile.isUHD || route.isMulti) { return profile.fps >= 50 ? 15 : 20 }
+        return 30
+    }
     var capabilities = CameraCapabilities()
     var controls = Controls()
     var conditions = Conditions()
@@ -40,7 +81,9 @@ struct CameraState {
     var audioLevel: Float = 0
 
     var canStart: Bool {
-        guard phase == .ready, videoReady, audioReady, conditions.load < .critical else { return false }
+        guard phase == .ready, videoReady, conditions.load < .critical else { return false }
+        if kind == .photo { return (conditions.availableBytes ?? 0) > 80_000_000 }
+        guard audioReady else { return false }
         return StorageBudget(profile: profile).canStart(available: conditions.availableBytes)
     }
 
@@ -48,6 +91,10 @@ struct CameraState {
         guard phase == .ready else { return nil }
         if conditions.load == .critical { return "Temperatura ou pressão crítica. Aguarda antes de gravar." }
         guard let bytes = conditions.availableBytes else { return "Espaço disponível por confirmar." }
+        if kind == .photo {
+            if bytes <= 80_000_000 { return "Liberta espaço para as duas fotos." }
+            return videoReady ? nil : "À espera de imagem…"
+        }
         if !StorageBudget(profile: profile).canStart(available: bytes) { return "Liberta espaço para os dois vídeos." }
         if !videoReady { return "À espera de imagem…" }
         if !audioReady { return "À espera de áudio…" }

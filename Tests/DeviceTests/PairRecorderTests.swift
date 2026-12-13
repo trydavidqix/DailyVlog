@@ -305,3 +305,145 @@ extension PairRecorderTests {
         await fulfillment(of: [callbacks], timeout: 5)
     }
 }
+
+extension PairRecorderTests {
+    private func surface(_ width: Int, _ height: Int, tenBit: Bool = false) throws -> CVPixelBuffer {
+        let type = tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                                    kCVPixelBufferMetalCompatibilityKey as String: true]
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, type, attrs as CFDictionary, &buffer)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        return try XCTUnwrap(buffer)
+    }
+
+    private func fill(_ buffer: CVPixelBuffer) throws {
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer)
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+        let chroma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 1))
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        memset(chroma, 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * (h / 2))
+        for y in 0..<h {
+            memset(base.advanced(by: y * stride), y < h / 2 ? 40 : 150, w / 2)
+            memset(base.advanced(by: y * stride + w / 2), y < h / 2 ? 85 : 210, w / 2)
+        }
+    }
+
+    func testNativeMetalPlanesForAllQuarterTurnsAndOutputShapes() async throws {
+        let renderer = try makeRenderer()
+        let planes = try XCTUnwrap(renderer.planes)
+        let source = try surface(384, 216)
+        try fill(source)
+        let reference: [SensorRotation: [UInt8]] = [
+            .up: [40, 85, 150, 210], .right: [150, 40, 210, 85],
+            .down: [210, 150, 85, 40], .left: [85, 210, 40, 150]
+        ]
+        for rotation in SensorRotation.allCases {
+            let frame = SensorFrame(pixel: source, pts: .zero, rotation: rotation)
+            let targets = try [surface(192, 108), surface(108, 192)]
+            let done = expectation(description: "Duas superfícies Metal")
+            try planes.submit(targets.map { (frame, $0) }, log: false) { ok in
+                XCTAssertTrue(ok)
+                done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 5)
+            for out in targets {
+                XCTAssertEqual(CVPixelBufferLockBaseAddress(out, .readOnly), kCVReturnSuccess)
+                defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+                let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(out, 0)).assumingMemoryBound(to: UInt8.self)
+                let w = CVPixelBufferGetWidth(out)
+                let h = CVPixelBufferGetHeight(out)
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(out, 0)
+                let values = [h / 4, h * 3 / 4].flatMap { y in [w / 4, w * 3 / 4].map { x in base[y * stride + x] } }
+                XCTAssertEqual(values, reference[rotation])
+            }
+        }
+    }
+
+    func testLiveWriterMaintainsIndependentRealSamplesAndSharedAudio() async throws {
+        let renderer = try makeRenderer()
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = DispatchQueue(label: "appcam.tests.native")
+        let key = SegmentKey()
+        let profile = CaptureProfile(.hd, 60, .hd, 30)
+        let recorder = try PairRecorder(key: key, directory: folder, profile: profile,
+            firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue, live: true,
+            onFailure: { error in XCTFail(error.localizedDescription) })
+        let source = try surface(1920, 1080)
+        try fill(source)
+        let ticks = 24
+        for index in 0..<ticks {
+            let pts = CMTime(value: Int64(6000 + index), timescale: 60)
+            let frame = SensorFrame(pixel: source, pts: pts, rotation: .right)
+            try queue.sync {
+                if index > 0 && index % 2 == 0 { try recorder.receiveAudio(audioPacket(pts: pts.seconds, index: index / 2)) }
+                try recorder.receiveSensors(SensorPair(first: frame, second: nil))
+            }
+            // Pace synthetic buffers so the simulator never has to sustain 60 FPS.
+            try await Task.sleep(for: .milliseconds(index == 0 ? 500 : 90))
+        }
+        let segment = await finish(recorder, queue: queue)
+        XCTAssertEqual(segment.written.count, 2)
+        XCTAssertEqual(segment.soundPackets, 12)
+        XCTAssertEqual(segment.horizontalFrames, 24)
+        XCTAssertEqual(segment.verticalFrames, 12)
+        XCTAssertEqual(segment.lossCount, 0)
+        XCTAssertTrue(segment.issues.isEmpty, segment.issues.joined())
+        for side in VideoSide.allCases {
+            let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            let video = try XCTUnwrap(videoTracks.first)
+            let audio = try XCTUnwrap(audioTracks.first)
+            let range = try await audio.load(.timeRange)
+            let vRange = try await video.load(.timeRange)
+            XCTAssertEqual(range.start.seconds, vRange.start.seconds, accuracy: 1.0 / 30)
+            XCTAssertEqual(range.end.seconds, vRange.end.seconds, accuracy: 1.0 / 30)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: video, outputSettings: nil)
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var pts = [Double]()
+            while let sample = output.copyNextSampleBuffer() { pts.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds) }
+            XCTAssertEqual(pts.count, side == .horizontal ? 24 : 12)
+            XCTAssertEqual(pts.count, Set(pts).count)
+            for (index, time) in pts.enumerated() {
+                XCTAssertEqual(time, Double(index) / Double(profile[side].fps), accuracy: 0.0001)
+            }
+        }
+    }
+
+    func testLogRequiresRealTenBitSignalAndTag() throws {
+        let eight = try surface(192, 108)
+        let ten = try surface(192, 108, tenBit: true)
+        XCTAssertFalse(PlaneRenderer.hasLog(eight))
+        XCTAssertFalse(PlaneRenderer.hasLog(ten))
+        XCTAssertThrowsError(try PlaneRenderer.tag(ten, like: eight, log: true))
+        if #available(iOS 17.2, *) {
+            CVBufferSetAttachment(ten, kCVImageBufferLogTransferFunctionKey,
+                                  kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
+            XCTAssertTrue(PlaneRenderer.hasLog(ten))
+            let out = try surface(108, 192, tenBit: true)
+            try PlaneRenderer.tag(out, like: ten, log: true)
+            XCTAssertTrue(PlaneRenderer.hasLog(out))
+        }
+    }
+
+    func testMicMeterUsesSignalAndMixedEncoderSettings() throws {
+        let level = try XCTUnwrap(AudioMeter.decibels(audioPacket(pts: 10, index: 0)))
+        XCTAssertEqual(level, -13.98, accuracy: 0.1)
+        let p = CaptureProfile(.uhd, 50, .hd, 25, quality: .high)
+        for side in VideoSide.allCases {
+            let settings = MovieChannel.settings(p, side: side)
+            let c = try XCTUnwrap(settings[AVVideoCompressionPropertiesKey] as? [String: Any])
+            XCTAssertEqual(c[AVVideoExpectedSourceFrameRateKey] as? Int, p[side].fps)
+            XCTAssertEqual(c[AVVideoAverageBitRateKey] as? Int, p[side].bitRate(.high))
+            XCTAssertEqual(settings[AVVideoWidthKey] as? Int, side == .horizontal ? 3840 : 1080)
+            XCTAssertEqual(settings[AVVideoHeightKey] as? Int, side == .horizontal ? 2160 : 1920)
+        }
+    }
+}

@@ -59,3 +59,34 @@ struct Framing: Sendable {
         return nil
     }
 }
+
+/// Two clocked inputs share a session. Consume each frame at most once and keep
+/// only a bounded amount of skew. The offset is measured in the session clock.
+struct FrameMatcher<Frame> {
+    private struct Stamped {
+        let value: Frame
+        let pts: Double
+    }
+    private var first: [Stamped] = []
+    private var second: [Stamped] = []
+    private(set) var discarded = 0
+
+    mutating func push(_ value: Frame, time: Double, secondary: Bool, fps: Int) -> (Frame, Frame)? {
+        guard time.isFinite, fps > 0 else { discarded += 1; return nil }
+        let entry = Stamped(value: value, pts: time)
+        if secondary { second.append(entry) } else { first.append(entry) }
+        if first.count > 3 { first.removeFirst(); discarded += 1 }
+        if second.count > 3 { second.removeFirst(); discarded += 1 }
+        let tolerance = 0.5 / Double(fps) + 0.0001
+        while let a = first.first, let b = second.first {
+            if abs(a.pts - b.pts) <= tolerance {
+                first.removeFirst()
+                second.removeFirst()
+                return (a.value, b.value)
+            }
+            if a.pts < b.pts { first.removeFirst() } else { second.removeFirst() }
+            discarded += 1
+        }
+        return nil
+    }
+}

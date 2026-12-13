@@ -171,3 +171,32 @@ struct AudioPipeline {
         return result
     }
 }
+
+enum AudioMeter {
+    /// Read microphone PCM in place. A bounded peak measurement handles both
+    /// planar and interleaved buffers without retaining or modifying samples.
+    static func decibels(_ packet: CMSampleBuffer) -> Float? {
+        guard let description = CMSampleBufferGetFormatDescription(packet),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { return nil }
+        return try? packet.withAudioBufferList { buffers, _ -> Float? in
+            var peak = Float.zero
+            for buffer in buffers {
+                guard let memory = buffer.mData else { continue }
+                if asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 && asbd.mBitsPerChannel == 32 {
+                    let samples = memory.assumingMemoryBound(to: Float.self)
+                    for index in 0..<min(4096, Int(buffer.mDataByteSize) / 4) {
+                        peak = max(peak, abs(samples[index]))
+                    }
+                } else if asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && asbd.mBitsPerChannel == 16 {
+                    let samples = memory.assumingMemoryBound(to: Int16.self)
+                    for index in 0..<min(4096, Int(buffer.mDataByteSize) / 2) {
+                        peak = max(peak, abs(Float(samples[index])) / 32768)
+                    }
+                } else { return nil }
+            }
+            return 20 * log10(max(peak, 0.00001))
+        }
+    }
+}

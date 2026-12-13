@@ -6,6 +6,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		627011A0501CB12510AFA002 /* CameraTrial.swift in Sources */ = { isa = PBXBuildFile; fileRef = 627011A0501CB12510AFA001 /* CameraTrial.swift */;};
 		7FF799749498F9192390D4B4 /* AppCamApp.swift in Sources */ = { isa = PBXBuildFile; fileRef = A571BF993F046328C92DBE78 /* AppCamApp.swift */;};
 		37C1B3A946106EF9D92DD834 /* CameraHardware.swift in Sources */ = { isa = PBXBuildFile; fileRef = C758582C7114EB835495DC96 /* CameraHardware.swift */;};
 		E43DA5E37217F29B1FCC9EAD /* CameraState.swift in Sources */ = { isa = PBXBuildFile; fileRef = F959A5E619839BB2BE008C2E /* CameraState.swift */;};
@@ -42,6 +43,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		627011A0501CB12510AFA001 /* CameraTrial.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CameraTrial.swift"; sourceTree = "<group>";};
 		A571BF993F046328C92DBE78 /* AppCamApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppCamApp.swift"; sourceTree = "<group>";};
 		C758582C7114EB835495DC96 /* CameraHardware.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CameraHardware.swift"; sourceTree = "<group>";};
 		F959A5E619839BB2BE008C2E /* CameraState.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CameraState.swift"; sourceTree = "<group>";};
@@ -83,7 +85,7 @@
 
 /* Begin PBXGroup section */
 		3EC217B5166FD7F375AD403D /* Camera */ = { isa = PBXGroup; children = ( C758582C7114EB835495DC96, F959A5E619839BB2BE008C2E, 2F3CE263C8C8365042C927FD, ); path = "Camera"; sourceTree = "<group>";};
-		84E4EDF26DE456115755D8CC /* Diagnostics */ = { isa = PBXGroup; children = ( 2DA7B06AE256C5A52C3F5FAB, ); path = "Diagnostics"; sourceTree = "<group>";};
+		84E4EDF26DE456115755D8CC /* Diagnostics */ = { isa = PBXGroup; children = ( 2DA7B06AE256C5A52C3F5FAB, 627011A0501CB12510AFA001, ); path = "Diagnostics"; sourceTree = "<group>";};
 		03C8EC56F6969E4A5A574DE1 /* FramePipeline */ = { isa = PBXGroup; children = ( 6171A9D9F5BD8916A72F24F0, ); path = "FramePipeline"; sourceTree = "<group>";};
 		829BD94F8E6CF129EEEA4AC6 /* Library */ = { isa = PBXGroup; children = ( 41A23A3CCB84125DAA8CE560, ); path = "Library"; sourceTree = "<group>";};
 		9244EFA94C625BB8E0CE7074 /* Recording */ = { isa = PBXGroup; children = ( 9C32192A040E0AAFBBACA479, 9A62613E0F903A5430906528, 310F5452C1085882398CBEE4, ); path = "Recording"; sourceTree = "<group>";};
@@ -159,6 +161,7 @@
                 37C1B3A946106EF9D92DD834 /* CameraHardware.swift */,
                 E43DA5E37217F29B1FCC9EAD /* CameraState.swift */,
                 F48A68F72FF31161D61E0656 /* CaptureEngine.swift */,
+                627011A0501CB12510AFA002 /* CameraTrial.swift */,
                 4F3BCF188257B5055F3667DA /* Conditions.swift */,
                 A78399756488ACB7E773FACF /* ImagePipeline.swift */,
                 14C4B28950E497166E9C66FA /* MediaLibrary.swift */,
@@ -253,11 +256,11 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
                 CODE_SIGN_STYLE = "Automatic";
-                CURRENT_PROJECT_VERSION = "1";
+                CURRENT_PROJECT_VERSION = "2";
                 GENERATE_INFOPLIST_FILE = "NO";
                 INFOPLIST_FILE = "App/Info.plist";
                 LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-                MARKETING_VERSION = "0.1.0";
+                MARKETING_VERSION = "0.2.0";
                 PRODUCT_BUNDLE_IDENTIFIER = "dev.appcam.ios";
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SWIFT_EMIT_LOC_STRINGS = "YES";
@@ -268,11 +271,11 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
                 CODE_SIGN_STYLE = "Automatic";
-                CURRENT_PROJECT_VERSION = "1";
+                CURRENT_PROJECT_VERSION = "2";
                 GENERATE_INFOPLIST_FILE = "NO";
                 INFOPLIST_FILE = "App/Info.plist";
                 LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-                MARKETING_VERSION = "0.1.0";
+                MARKETING_VERSION = "0.2.0";
                 PRODUCT_BUNDLE_IDENTIFIER = "dev.appcam.ios";
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SWIFT_EMIT_LOC_STRINGS = "YES";

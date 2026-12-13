@@ -5,11 +5,14 @@ import Combine
 
 @main
 struct AppCamApp: App {
+    init() { TrialSession.removeInterruptedChecks() }
     var body: some Scene {
         WindowGroup {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
                 ProcessInfo.processInfo.arguments.contains("-AppCamTesting") {
                 Color.black
+            } else if ProcessInfo.processInfo.arguments.contains("-AppCamCameraCheck") {
+                TrialScreen().preferredColorScheme(.dark)
             } else {
                 CameraScreen()
                     .preferredColorScheme(.dark)
@@ -25,6 +28,11 @@ final class CameraModel: ObservableObject {
     @Published private(set) var permissionDenied = false
     @Published var libraryOpen = false
     @Published var infoOpen = false
+    @Published var grid = false
+    @Published var reticle = false
+    @Published var showLevel = false
+    @Published var inset = false
+    @Published var swapInset = false
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
     private(set) var engine: CaptureEngine?
@@ -59,12 +67,15 @@ final class CameraModel: ObservableObject {
             let camera = await Self.permission(.video)
             let microphone = camera ? await Self.permission(.audio) : false
             guard active, !libraryOpen else { return }
-            permissionDenied = !camera || !microphone
+            permissionDenied = !camera
             guard !permissionDenied else {
                 state.phase = .failed
                 state.message = "Ativa a câmara e o microfone nas Definições para gravar os dois vídeos com som."
                 return
             }
+            await PhotoDelivery.requestOnce()
+            guard active, !libraryOpen else { return }
+            if !microphone { state.message = "Ativa o microfone nas Definições para usar o modo Vídeo." }
             engine?.activate()
         }
     }
@@ -109,6 +120,8 @@ final class CameraModel: ObservableObject {
 
     func toggleRecording() {
         if state.phase.canStop { engine?.stopRecording() }
-        else if state.canStart { engine?.record() }
+        else if state.canStart {
+            if state.kind == .photo { engine?.photograph() } else { engine?.record() }
+        }
     }
 }

@@ -5,11 +5,20 @@ import UIKit
 
 struct CameraCapabilities {
     var profiles: [CaptureProfile] = []
+    var routes: [CameraRoute] = []
+    var lensNames: [Lens: String] = [:]
     var zoom = 1.0...1.0
+    var native2x = false
     var ev: ClosedRange<Float> = 0...0
+    var iso: ClosedRange<Float>?
+    var shutter: ClosedRange<Double>?
+    var manualWhiteBalance = false
     var manualFocus = false
     var tapFocus = false
     var standard = false
+    var log = false
+    var alternateColorProfiles: [CaptureProfile] = []
+    var microphone = false
 }
 
 struct Controls {
@@ -17,189 +26,398 @@ struct Controls {
     var exposure: Float = 0
     var focus: Float?
     var stabilize = false
+    var iso: Float?
+    var shutter: Double?
+    var kelvin: Float?
 }
 
-/// Only the session queue mutates the device, the audio session or the graph.
-/// No session method waits synchronously for the sample or main queue.
+private struct FormatKey: Hashable {
+    let width: Int
+    let height: Int
+    let fps: Int
+    let eco: Bool
+    let log: Bool
+
+    init(_ p: CaptureProfile, multi: Bool) {
+        width = multi ? p.horizontal.resolution.width : p.width
+        height = multi ? p.vertical.resolution.width : p.height
+        fps = p.fps
+        eco = !multi && !p.isUHD && p.quality == .eco
+        log = p.log
+    }
+}
+
+/// All graph edits, capability checks and device mutations run on this one queue.
 final class CameraHardware {
     typealias Delegate = AVCaptureVideoDataOutputSampleBufferDelegate & AVCaptureAudioDataOutputSampleBufferDelegate
-    let session = AVCaptureSession()
-    let video = AVCaptureVideoDataOutput()
-    let audio = AVCaptureAudioDataOutput()
+    private(set) var session = AVCaptureSession()
+    private(set) var video = AVCaptureVideoDataOutput()
+    private(set) var otherVideo: AVCaptureVideoDataOutput?
+    private(set) var audio = AVCaptureAudioDataOutput()
     let queue = DispatchQueue(label: "appcam.camera.session", qos: .userInitiated)
-    private var device: AVCaptureDevice?
-    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var devices: [AVCaptureDevice] = []
+    private var inputs: [AVCaptureDeviceInput] = []
+    private var rotations: [AVCaptureDevice.RotationCoordinator] = []
     private var audioActive = false
     private var space: Int64?
     private var selected: CaptureProfile?
+    private var outputs: [AVCaptureVideoDataOutput] { [video, otherVideo].compactMap { $0 } }
 
-    // Explicit priority, based on layer-editor's injectable discovery list.
-    // Prefer a physical 1× lens to avoid an automatic lens change mid-take.
-    private func primaryDevice() throws -> AVCaptureDevice {
-        let types: [AVCaptureDevice.DeviceType] = [
-            .builtInWideAngleCamera, .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera
-        ]
-        let candidates = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .back).devices
-        for type in types {
-            if let match = candidates.first(where: { $0.deviceType == type }) { return match }
+    private func discover() -> ([Lens: AVCaptureDevice], [CameraRoute], [Lens: String]) {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
+            mediaType: .video, position: .unspecified)
+        var cameras = [Lens: AVCaptureDevice]()
+        for device in discovery.devices {
+            if device.position == .front && device.deviceType == .builtInWideAngleCamera { cameras[.front] = device }
+            if device.position != .back { continue }
+            if device.deviceType == .builtInWideAngleCamera { cameras[.main] = device }
+            if device.deviceType == .builtInUltraWideCamera { cameras[.ultra] = device }
+            if device.deviceType == .builtInTelephotoCamera { cameras[.tele] = device }
         }
-        throw RecordingError.camera("Sem câmara traseira disponível. Usa um iPhone físico.")
+        let available = Lens.allCases.filter { cameras[$0] != nil }
+        var routes = available.map { CameraRoute(primary: $0) }
+        var names: [Lens: String] = [.main: "1×", .ultra: "0,5×", .front: "Frontal", .tele: "Tele"]
+        // Read real optical switching boundaries from the virtual rear camera.
+        if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
+            let factors = [1.0] + triple.virtualDeviceSwitchOverVideoZoomFactors.map(\.doubleValue)
+            let physical = triple.constituentDevices
+            if factors.count == physical.count,
+               let wide = physical.firstIndex(where: { $0.deviceType == .builtInWideAngleCamera }),
+               let tele = physical.firstIndex(where: { $0.deviceType == .builtInTelephotoCamera }) {
+                names[.tele] = String(format: "%.1g×", factors[tele] / factors[wide])
+            }
+        }
+        if AVCaptureMultiCamSession.isMultiCamSupported {
+            let sets = discovery.supportedMultiCamDeviceSets
+            for primary in available {
+                for secondary in available where primary != secondary {
+                    guard let a = cameras[primary], let b = cameras[secondary],
+                          sets.contains(where: { $0.contains(a) && $0.contains(b) }),
+                          [a, b].allSatisfy({ $0.formats.contains(where: { $0.isMultiCamSupported }) }) else { continue }
+                    routes.append(CameraRoute(primary: primary, secondary: secondary))
+                }
+            }
+        }
+        return (cameras, routes, names)
     }
 
-    /// Search actual short and long edges and a range that includes the exact FPS.
-    private func format(_ profile: CaptureProfile, device: AVCaptureDevice,
-                        stabilize: Bool) -> AVCaptureDevice.Format? {
+    private func findFormat(_ p: CaptureProfile, side: VideoSide, camera: AVCaptureDevice,
+                            multi: Bool, stabilize: Bool) -> AVCaptureDevice.Format? {
         var best: AVCaptureDevice.Format?
         var bestRank = Int.min
-        for format in device.formats {
+        for format in camera.formats {
             let description = format.formatDescription
             let type = CMFormatDescriptionGetMediaSubType(description)
             let full = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            guard !format.unsupportedCaptureOutputClasses.contains(where: { $0 == AVCaptureVideoDataOutput.self }),
-                  full || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                  format.supportedColorSpaces.contains(.sRGB),
+            guard !multi || format.isMultiCamSupported,
+                  !format.unsupportedCaptureOutputClasses.contains(where: { $0 == AVCaptureVideoDataOutput.self }),
                   format.videoSupportedFrameRateRanges.contains(where: {
-                      $0.minFrameRate <= Double(profile.fps) && $0.maxFrameRate >= Double(profile.fps)
+                      $0.minFrameRate <= Double(p.fps) && $0.maxFrameRate >= Double(p.fps)
                   }) else { continue }
+            if p.log {
+                guard #available(iOS 17.4, *), !multi, format.supportedColorSpaces.contains(.appleLog),
+                      type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else { continue }
+            } else {
+                guard full || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                      format.supportedColorSpaces.contains(.sRGB) else { continue }
+            }
             let dimensions = CMVideoFormatDescriptionGetDimensions(description)
             let candidate = SensorCandidate(width: Int(dimensions.width), height: Int(dimensions.height),
                 fullRange: full, binned: format.isVideoBinned,
                 supportsStandardStabilization: format.isVideoStabilizationModeSupported(.standard))
-            guard let score = candidate.rank(for: profile, stabilize: stabilize), score > bestRank else { continue }
-            best = format
-            bestRank = score
+            var rank: Int
+            if multi {
+                let mode = p[side].resolution
+                guard candidate.width == mode.width, candidate.height == mode.height else { continue }
+                rank = candidate.binned ? 20 : 10
+                if stabilize && candidate.supportsStandardStabilization { rank += 100 }
+            } else {
+                guard let score = candidate.rank(for: p, stabilize: stabilize) else { continue }
+                rank = score
+            }
+            if !full { rank += 15 }
+            if rank > bestRank { bestRank = rank; best = format }
         }
         return best
     }
 
-    /// A container check only. Sustained dual encoding is measured during recording.
-    private func supportedProfiles(for device: AVCaptureDevice) throws -> [CaptureProfile] {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-        defer { try? FileManager.default.removeItem(at: url) }
-        let probe = try AVAssetWriter(outputURL: url, fileType: .mov)
-        return CaptureProfile.allCases.filter { profile in
-            format(profile, device: device, stabilize: false) != nil && VideoSide.allCases.allSatisfy {
-                probe.canApply(outputSettings: MovieChannel.settings(profile, side: $0), forMediaType: .video)
+    func start(requested: CaptureProfile, route: CameraRoute, kind: CaptureKind, controls: Controls,
+               delegate: Delegate, samples: DispatchQueue) throws -> (CaptureProfile, CameraCapabilities, Conditions) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        stop()
+        let (cameras, routes, names) = discover()
+        guard routes.contains(route), let primary = cameras[route.primary] else {
+            throw RecordingError.camera("O iPhone não oferece esta combinação de câmaras.")
+        }
+        devices = [primary]
+        if let lens = route.secondary, let secondary = cameras[lens] { devices.append(secondary) }
+        let multi = route.isMulti
+        let enableMic = kind == .video && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        var caps = CameraCapabilities()
+        caps.routes = routes
+        caps.lensNames = names
+        caps.microphone = enableMic
+        if #available(iOS 17.4, *), !multi, kind == .video {
+            caps.log = primary.formats.contains {
+                $0.supportedColorSpaces.contains(.appleLog) &&
+                CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             }
         }
-    }
-
-    func start(requested: CaptureProfile, controls: Controls, delegate: Delegate, samples: DispatchQueue)
-        throws -> (CaptureProfile, CameraCapabilities, Conditions) {
-        dispatchPrecondition(condition: .onQueue(queue))
-        let camera = try primaryDevice()
-        let modes = try supportedProfiles(for: camera)
-        guard var profile = requested.bestAvailable(in: modes) else {
-            throw RecordingError.camera("A câmara não oferece um formato compatível com os dois vídeos.")
+        guard !requested.log || caps.log else { throw RecordingError.camera("Apple Log indisponível nesta configuração.") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        var formatTable: [FormatKey: [AVCaptureDevice.Format]] = [:]
+        var encoderTable: [String: Bool] = [:]
+        var tried = Set<FormatKey>()
+        let modes = CaptureProfile.choices(log: requested.log).filter { p in
+            if kind == .photo && (p.fps != 30 || p.minimumFPS != 30 || p.quality != .standard) { return false }
+            let key = FormatKey(p, multi: multi)
+            if tried.insert(key).inserted {
+                let formats = devices.enumerated().compactMap { index, camera in
+                    findFormat(p, side: index == 0 ? .horizontal : .vertical, camera: camera,
+                               multi: multi, stabilize: controls.stabilize)
+                }
+                if formats.count == devices.count { formatTable[key] = formats }
+            }
+            guard formatTable[key] != nil else { return false }
+            return kind == .photo || VideoSide.allCases.allSatisfy { side in
+                let identifier = side.id + p[side].id + String(p.quality.rawValue)
+                if let cached = encoderTable[identifier] { return cached }
+                let ok = writer.canApply(outputSettings: MovieChannel.settings(p, side: side), forMediaType: .video)
+                encoderTable[identifier] = ok
+                return ok
+            }
         }
-        let load = max(Conditions.systemLoad(), Conditions.cameraLoad(camera))
-        switch QualityPolicy.preview(current: profile, supported: modes, load: load) {
+        if caps.log {
+            var valid = [FormatKey: Bool]()
+            var sideValidation = [String: Bool]()
+            caps.alternateColorProfiles = CaptureProfile.choices(log: !requested.log).filter { p in
+                let key = FormatKey(p, multi: false)
+                if valid[key] == nil {
+                    valid[key] = findFormat(p, side: .horizontal, camera: primary, multi: false,
+                                            stabilize: controls.stabilize) != nil
+                }
+                guard valid[key] == true else { return false }
+                return VideoSide.allCases.allSatisfy { side in
+                    let identifier = side.id + p[side].id + String(p.quality.rawValue)
+                    if let cached = sideValidation[identifier] { return cached }
+                    let ok = writer.canApply(outputSettings: MovieChannel.settings(p, side: side), forMediaType: .video)
+                    sideValidation[identifier] = ok
+                    return ok
+                }
+            }
+            if !requested.log { caps.log = !caps.alternateColorProfiles.isEmpty }
+        }
+        guard let initial = requested.bestAvailable(in: modes) ?? modes.first(where: { $0 == .hd30 }) ?? modes.first,
+              let initialFormats = formatTable[FormatKey(initial, multi: multi)] else {
+            throw RecordingError.camera("Não há formatos compatíveis para as duas saídas.")
+        }
+        try setupGraph(multi: multi, microphone: enableMic, formats: initialFormats, profile: initial,
+                       controls: controls)
+        var eligible = modes
+        if multi {
+            // Validate each unique sensor combination against the *actual* graph.
+            // No copying of single-camera capability claims into a MultiCam menu.
+            var accepted = Set<FormatKey>()
+            var measured = Set<FormatKey>()
+            for p in modes {
+                let key = FormatKey(p, multi: true)
+                guard measured.insert(key).inserted, let formats = formatTable[key] else { continue }
+                do {
+                    try fixFormat(formats, profile: p, controls: controls)
+                    if affordable { accepted.insert(key) }
+                } catch { continue }
+            }
+            eligible = modes.filter { accepted.contains(FormatKey($0, multi: true)) }
+        }
+        guard var profile = requested.bestAvailable(in: eligible) ?? eligible.first(where: { $0 == .hd30 }) ?? eligible.first else {
+            throw RecordingError.camera("Este par de câmaras excede o orçamento do iPhone.")
+        }
+        let pressure = max(Conditions.systemLoad(), devices.map(Conditions.cameraLoad).max() ?? .normal)
+        switch QualityPolicy.preview(current: profile, supported: eligible, load: pressure) {
         case .keep: break
         case .reduce(let safe): profile = safe
         case .stop: throw RecordingError.camera("Pressão excessiva. Deixa o iPhone arrefecer.")
         }
-        guard let selectedFormat = format(profile, device: camera, stabilize: controls.stabilize) else {
-            throw RecordingError.camera("O formato selecionado deixou de estar disponível.")
+        if kind == .video {
+            // Only prepare a real pair for the selected settings, never dozens of
+            // sessions on every slider change. Remove rejected configurations.
+            while !MovieChannel.canPrepareEncoders(profile) {
+                let rejected = profile
+                eligible.removeAll { $0.horizontal.resolution == rejected.horizontal.resolution &&
+                    $0.vertical.resolution == rejected.vertical.resolution && $0.fps >= rejected.fps }
+                guard let safe = rejected.nextLower(in: eligible) else {
+                    throw RecordingError.capacity("O iPhone não conseguiu reservar os dois codificadores.")
+                }
+                profile = safe
+            }
         }
-        if session.isRunning || session.isInterrupted { session.stopRunning() }
-        let av = AVAudioSession.sharedInstance()
-        try av.setCategory(.record, mode: .videoRecording)
-        try av.setActive(true)
-        audioActive = true
-        selected = nil
-        try configure(camera: camera, format: selectedFormat, profile: profile,
-                      controls: controls, delegate: delegate, samples: samples)
-        device = camera
-        rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: nil)
+        guard let formats = formatTable[FormatKey(profile, multi: multi)] else {
+            throw RecordingError.camera("O formato deixou de estar disponível.")
+        }
+        try fixFormat(formats, profile: profile, controls: controls)
+        guard affordable else { throw RecordingError.capacity("O custo das câmaras excedeu o limite.") }
+        rotations = devices.map { AVCaptureDevice.RotationCoordinator(device: $0, previewLayer: nil) }
         selected = profile
+        for pipe in outputs { pipe.setSampleBufferDelegate(delegate, queue: samples) }
+        if enableMic { audio.setSampleBufferDelegate(delegate, queue: samples) }
         session.startRunning()
         guard session.isRunning else { throw RecordingError.camera("A sessão de câmara não arrancou.") }
 
-        var capabilities = CameraCapabilities()
-        capabilities.profiles = modes
-        let minZoom = Double(max(1, camera.minAvailableVideoZoomFactor))
-        let maxZoom = Double(min(camera.maxAvailableVideoZoomFactor, selectedFormat.videoMaxZoomFactor, 10))
-        capabilities.zoom = minZoom...max(minZoom, maxZoom)
-        capabilities.ev = max(-3, camera.minExposureTargetBias)...min(3, camera.maxExposureTargetBias)
-        capabilities.manualFocus = camera.isLockingFocusWithCustomLensPositionSupported
-        capabilities.tapFocus = camera.isFocusPointOfInterestSupported || camera.isExposurePointOfInterestSupported
-        capabilities.standard = selectedFormat.isVideoStabilizationModeSupported(.standard)
-            && video.connection(with: .video)?.isVideoStabilizationSupported == true
-        return (profile, capabilities, conditions(refreshDisk: true))
+        let format = primary.activeFormat
+        caps.profiles = eligible
+        let minZoom = Double(max(1, primary.minAvailableVideoZoomFactor))
+        let maxZoom = Double(min(primary.maxAvailableVideoZoomFactor, format.videoMaxZoomFactor, 10))
+        caps.zoom = minZoom...max(minZoom, maxZoom)
+        caps.native2x = format.secondaryNativeResolutionZoomFactors.contains(2.0)
+        caps.ev = max(-3, primary.minExposureTargetBias)...min(3, primary.maxExposureTargetBias)
+        caps.manualFocus = primary.isLockingFocusWithCustomLensPositionSupported
+        caps.tapFocus = primary.isFocusPointOfInterestSupported || primary.isExposurePointOfInterestSupported
+        caps.standard = zip(outputs, formats).allSatisfy { output, format in
+            format.isVideoStabilizationModeSupported(.standard) &&
+                output.connection(with: .video)?.isVideoStabilizationSupported == true
+        }
+        if primary.isExposureModeSupported(.custom), format.minISO < format.maxISO {
+            let low = format.minExposureDuration.seconds
+            let high = min(format.maxExposureDuration.seconds, 1.0 / Double(profile.fps))
+            if low.isFinite && high.isFinite && low > 0 && low < high {
+                caps.iso = format.minISO...format.maxISO
+                caps.shutter = low...high
+            }
+        }
+        caps.manualWhiteBalance = primary.isLockingWhiteBalanceWithCustomDeviceGainsSupported
+        return (profile, caps, conditions(refreshDisk: true))
     }
 
-    private func configure(camera: AVCaptureDevice, format: AVCaptureDevice.Format,
-                           profile: CaptureProfile, controls: Controls,
-                           delegate: Delegate, samples: DispatchQueue) throws {
-        guard let microphone = AVCaptureDevice.default(for: .audio) else {
-            throw RecordingError.audio("Liga um microfone antes de gravar.")
+    private var affordable: Bool {
+        guard let graph = session as? AVCaptureMultiCamSession else { return true }
+        return graph.hardwareCost <= 1 && graph.systemPressureCost <= 1
+    }
+
+    private func setupGraph(multi: Bool, microphone: Bool, formats: [AVCaptureDevice.Format],
+                            profile: CaptureProfile, controls: Controls) throws {
+        if microphone {
+            let av = AVAudioSession.sharedInstance()
+            try av.setCategory(.record, mode: .videoRecording)
+            try av.setActive(true)
+            audioActive = true
         }
-        let inputs = try [AVCaptureDeviceInput(device: camera), AVCaptureDeviceInput(device: microphone)]
+        session = multi ? AVCaptureMultiCamSession() : AVCaptureSession()
+        video = AVCaptureVideoDataOutput()
+        otherVideo = multi ? AVCaptureVideoDataOutput() : nil
+        audio = AVCaptureAudioDataOutput()
+        inputs = try devices.map { try AVCaptureDeviceInput(device: $0) }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        for current in session.outputs { session.removeOutput(current) }
-        for current in session.inputs { session.removeInput(current) }
         session.automaticallyConfiguresApplicationAudioSession = false
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
-        for input in inputs {
-            guard session.canAddInput(input) else { throw RecordingError.camera("Entrada de captura recusada.") }
-            session.addInput(input)
+        let pipes = outputs
+        for (index, input) in inputs.enumerated() {
+            if multi { try tune(input.device, format: formats[index], profile: profile, controls: nil) }
+            pipes[index].alwaysDiscardsLateVideoFrames = true
+            try connect(input, to: pipes[index], media: .video)
         }
-        // Assigning activeFormat inside this configuration also switches iOS
-        // to input priority. Do not reject a camera based on a preset alone.
-        if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
+        if microphone {
+            guard let mic = AVCaptureDevice.default(for: .audio) else {
+                throw RecordingError.audio("Liga um microfone antes de gravar.")
+            }
+            try connect(AVCaptureDeviceInput(device: mic), to: audio, media: .audio)
+        }
+        if !multi && session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
+    }
 
-        video.alwaysDiscardsLateVideoFrames = true
-        guard session.canAddOutput(video) else { throw RecordingError.camera("Saída de vídeo indisponível.") }
-        session.addOutput(video)
-        guard session.canAddOutput(audio) else { throw RecordingError.audio("Saída de som indisponível.") }
-        session.addOutput(audio)
-        do {
-            try camera.lockForConfiguration()
-            defer { camera.unlockForConfiguration() }
-            camera.activeFormat = format
-            camera.automaticallyAdjustsVideoHDREnabled = false
-            if camera.isVideoHDREnabled { camera.isVideoHDREnabled = false }
-            camera.activeColorSpace = .sRGB
-            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
-            camera.activeVideoMinFrameDuration = frameDuration
-            camera.activeVideoMaxFrameDuration = frameDuration
-            if camera.isSmoothAutoFocusSupported { camera.isSmoothAutoFocusEnabled = true }
-            applyControls(controls, camera: camera, ramp: false)
+    private func connect(_ input: AVCaptureDeviceInput, to output: AVCaptureOutput, media: AVMediaType) throws {
+        guard session.canAddInput(input) else { throw RecordingError.camera("Entrada de captura recusada.") }
+        session.addInputWithNoConnections(input)
+        guard session.canAddOutput(output) else { throw RecordingError.camera("Saída de captura recusada.") }
+        session.addOutputWithNoConnections(output)
+        guard let port = input.ports.first(where: { $0.mediaType == media }) else {
+            throw RecordingError.camera("A entrada não oferece o tipo de sinal necessário.")
         }
-        video.automaticallyConfiguresOutputBufferDimensions = false
-        video.deliversPreviewSizedOutputBuffers = false
-        let nativeType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
-        let supported = video.availableVideoPixelFormatTypes
-        let formats = [nativeType, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-        guard let chosen = formats.first(where: { supported.contains($0) }) else {
-            throw RecordingError.camera("Nenhuma saída YCbCr de 8 bits disponível.")
+        let connection = AVCaptureConnection(inputPorts: [port], output: output)
+        guard session.canAddConnection(connection) else { throw RecordingError.camera("Ligação de captura recusada.") }
+        session.addConnection(connection)
+    }
+
+    private func tune(_ camera: AVCaptureDevice, format: AVCaptureDevice.Format, profile: CaptureProfile,
+                      controls: Controls?) throws {
+        try camera.lockForConfiguration()
+        defer { camera.unlockForConfiguration() }
+        camera.activeFormat = format
+        camera.automaticallyAdjustsVideoHDREnabled = false
+        if camera.isVideoHDREnabled && format.isVideoHDRSupported { camera.isVideoHDREnabled = false }
+        camera.activeColorSpace = profile.log ? .appleLog : .sRGB
+        let duration = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
+        camera.activeVideoMinFrameDuration = duration
+        camera.activeVideoMaxFrameDuration = duration
+        if camera.isSmoothAutoFocusSupported { camera.isSmoothAutoFocusEnabled = true }
+        if let controls { applyControls(controls, camera: camera, ramp: false) }
+    }
+
+    private func fixFormat(_ formats: [AVCaptureDevice.Format], profile: CaptureProfile,
+                           controls: Controls) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        let pipes = outputs
+        let standard = controls.stabilize && zip(pipes, formats).allSatisfy { pipe, format in
+            format.isVideoStabilizationModeSupported(.standard) &&
+                pipe.connection(with: .video)?.isVideoStabilizationSupported == true
         }
-        video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: chosen]
-        guard let connection = video.connection(with: .video), connection.isVideoRotationAngleSupported(0) else {
-            throw RecordingError.camera("Não foi possível obter uma imagem sem rotação.")
+        for (index, input) in inputs.enumerated() {
+            let camera = input.device
+            if session is AVCaptureMultiCamSession { input.videoMinFrameDurationOverride = .invalid }
+            try tune(camera, format: formats[index], profile: profile,
+                     controls: index == 0 ? controls : Controls())
+            if session is AVCaptureMultiCamSession {
+                input.videoMinFrameDurationOverride = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
+            }
+            let pipe = pipes[index]
+            pipe.automaticallyConfiguresOutputBufferDimensions = false
+            pipe.deliversPreviewSizedOutputBuffers = false
+            let expected = MovieChannel.pixelType(for: profile)
+            let supported = pipe.availableVideoPixelFormatTypes
+            let actual: OSType
+            if supported.contains(expected) { actual = expected }
+            else if !profile.log && supported.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                actual = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            } else { throw RecordingError.camera("Não há uma saída YCbCr compatível com este perfil.") }
+            pipe.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: actual]
+            guard let connection = pipe.connection(with: .video), connection.isVideoRotationAngleSupported(0) else {
+                throw RecordingError.camera("Não foi possível obter uma imagem sem rotação.")
+            }
+            connection.videoRotationAngle = 0
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+            if connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = standard ? .standard : .off
+            }
         }
-        connection.videoRotationAngle = 0
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
-        }
-        if connection.isVideoStabilizationSupported {
-            let enabled = controls.stabilize && format.isVideoStabilizationModeSupported(.standard)
-            connection.preferredVideoStabilizationMode = enabled ? .standard : .off
-        }
-        video.setSampleBufferDelegate(delegate, queue: samples)
-        audio.setSampleBufferDelegate(delegate, queue: samples)
     }
 
     func conditions(refreshDisk: Bool) -> Conditions {
         dispatchPrecondition(condition: .onQueue(queue))
         if refreshDisk { space = Conditions.freeSpace() }
-        let degrees = Double(rotation?.videoRotationAngleForHorizonLevelCapture ?? 90)
-        return Conditions(system: Conditions.systemLoad(), camera: device.map(Conditions.cameraLoad) ?? .normal,
-                          availableBytes: space, stabilized: video.connection(with: .video)?.activeVideoStabilizationMode == .standard,
-                          rotation: SensorRotation(degrees: degrees))
+        let angles = rotations.map { SensorRotation(degrees: Double($0.videoRotationAngleForHorizonLevelCapture)) }
+        let multi = session as? AVCaptureMultiCamSession
+        var reading = Conditions(system: Conditions.systemLoad(), camera: devices.map(Conditions.cameraLoad).max() ?? .normal,
+            availableBytes: space, stabilized: outputs.allSatisfy { $0.connection(with: .video)?.activeVideoStabilizationMode == .standard },
+            rotation: angles.first ?? .right, secondaryRotation: angles.dropFirst().first,
+            hardwareCost: multi?.hardwareCost, pressureCost: multi?.systemPressureCost)
+        if let camera = devices.first {
+            reading.iso = camera.iso
+            reading.shutter = camera.exposureDuration.seconds
+            let gains = camera.deviceWhiteBalanceGains
+            let maxGain = camera.maxWhiteBalanceGain
+            if [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy({ $0 >= 1 && $0 <= maxGain }) {
+                reading.kelvin = camera.temperatureAndTintValues(for: gains).temperature
+            }
+        }
+        if !affordable { reading.camera = max(.serious, reading.camera) }
+        return reading
     }
 
     private func applyControls(_ settings: Controls, camera: AVCaptureDevice, ramp: Bool) {
@@ -213,27 +431,50 @@ final class CameraHardware {
         } else if camera.isFocusModeSupported(.continuousAutoFocus) {
             camera.focusMode = .continuousAutoFocus
         }
-        if camera.isExposureModeSupported(.continuousAutoExposure) { camera.exposureMode = .continuousAutoExposure }
-        camera.setExposureTargetBias(min(max(settings.exposure, camera.minExposureTargetBias),
-                                        camera.maxExposureTargetBias), completionHandler: nil)
+        if let iso = settings.iso, let seconds = settings.shutter, camera.isExposureModeSupported(.custom) {
+            let format = camera.activeFormat
+            let duration = CMTime(seconds: seconds, preferredTimescale: 1_000_000_000)
+            let longest = min(format.maxExposureDuration, camera.activeVideoMinFrameDuration)
+            let value = min(max(duration, format.minExposureDuration), longest)
+            camera.setExposureModeCustom(duration: value, iso: min(max(iso, format.minISO), format.maxISO),
+                                         completionHandler: nil)
+        } else {
+            if camera.isExposureModeSupported(.continuousAutoExposure) { camera.exposureMode = .continuousAutoExposure }
+            camera.setExposureTargetBias(min(max(settings.exposure, camera.minExposureTargetBias),
+                                             camera.maxExposureTargetBias), completionHandler: nil)
+        }
+        if let k = settings.kelvin, camera.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+            let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: min(9_000, max(2_500, k)), tint: 0)
+            var gains = camera.deviceWhiteBalanceGains(for: values)
+            let high = camera.maxWhiteBalanceGain
+            func clamp(_ value: Float) -> Float { value.isFinite ? min(high, max(1, value)) : 1 }
+            gains.redGain = clamp(gains.redGain)
+            gains.greenGain = clamp(gains.greenGain)
+            gains.blueGain = clamp(gains.blueGain)
+            camera.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+        } else if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+            camera.whiteBalanceMode = .continuousAutoWhiteBalance
+        }
     }
 
-    func adjust(_ controls: Controls, focusPoint: Point2?, failure: @escaping (String) -> Void) {
+    func adjust(_ controls: Controls, focusPoint: Point2?, secondary: Bool, failure: @escaping (String) -> Void) {
         queue.async { [self] in
-            guard let device, selected != nil else { return }
+            let index = secondary ? 1 : 0
+            guard devices.indices.contains(index), selected != nil else { return }
+            let camera = devices[index]
             do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                applyControls(controls, camera: device, ramp: true)
+                try camera.lockForConfiguration()
+                defer { camera.unlockForConfiguration() }
+                if !secondary { applyControls(controls, camera: camera, ramp: true) }
                 if let point = focusPoint {
                     let target = CGPoint(x: point.x, y: point.y)
-                    if device.isFocusPointOfInterestSupported && controls.focus == nil {
-                        device.focusPointOfInterest = target
-                        if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
+                    if camera.isFocusPointOfInterestSupported && (secondary || controls.focus == nil) {
+                        camera.focusPointOfInterest = target
+                        if camera.isFocusModeSupported(.autoFocus) { camera.focusMode = .autoFocus }
                     }
-                    if device.isExposurePointOfInterestSupported {
-                        device.exposurePointOfInterest = target
-                        if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                    if camera.isExposurePointOfInterestSupported && (secondary || controls.iso == nil) {
+                        camera.exposurePointOfInterest = target
+                        if camera.isExposureModeSupported(.continuousAutoExposure) { camera.exposureMode = .continuousAutoExposure }
                     }
                 }
             } catch { failure("A câmara recusou o ajuste.") }
@@ -242,16 +483,20 @@ final class CameraHardware {
 
     func stop() {
         dispatchPrecondition(condition: .onQueue(queue))
-        // Also cancel a pending start after a system interruption.
-        session.stopRunning()
-        video.setSampleBufferDelegate(nil, queue: nil)
+        if session.isRunning || session.isInterrupted { session.stopRunning() }
+        for output in outputs { output.setSampleBufferDelegate(nil, queue: nil) }
         audio.setSampleBufferDelegate(nil, queue: nil)
+        session.beginConfiguration()
+        for output in session.outputs { session.removeOutput(output) }
+        for input in session.inputs { session.removeInput(input) }
+        session.commitConfiguration()
         if audioActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             audioActive = false
         }
         selected = nil
-        device = nil
-        rotation = nil
+        devices = []
+        rotations = []
+        inputs = []
     }
 }

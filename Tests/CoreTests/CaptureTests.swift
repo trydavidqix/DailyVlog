@@ -6,6 +6,50 @@ import XCTest
 #endif
 
 final class CaptureTests: XCTestCase {
+    func testIndependentOutputsAndExactRateDivisors() throws {
+        for profile in CaptureProfile.choices(log: false) {
+            XCTAssertTrue(profile.isExact)
+            for side in VideoSide.allCases {
+                let mode = profile[side]
+                let gate = FrameCadence(sourceRate: profile.fps, targetRate: mode.fps)
+                let actual = (0..<Int64(profile.fps * 10)).filter { gate.accepts($0) }
+                XCTAssertEqual(actual.count, 10 * mode.fps)
+                XCTAssertEqual(Set(actual).count, actual.count)
+            }
+        }
+        let p = CaptureProfile(.uhd, 60, .hd, 30)
+        XCTAssertEqual(p.totalBitRate, 72_000_000)
+        XCTAssertEqual(VideoSide.horizontal.size(for: p), Size2(3840, 2160))
+        XCTAssertEqual(VideoSide.vertical.size(for: p), Size2(1080, 1920))
+        XCTAssertTrue(CaptureProfile(.uhd, 50, .hd, 25).isPAL)
+        XCTAssertFalse(CaptureProfile(.hd, 60, .uhd, 25).isExact)
+        XCTAssertFalse(FrameCadence(sourceRate: 60, targetRate: 24).accepts(5))
+        XCTAssertTrue(CaptureProfile(.hd, 24, .hd, 24).isExact)
+        let frame = try Framing(sensor: Size2(3840, 2160), rotation: .up, profile: p)
+        XCTAssertNil(frame.enlargedSide)
+    }
+
+    func testReceiptMigrationAndAsymmetricDowngrades() throws {
+        for (index, p) in CaptureProfile.legacy.enumerated() {
+            XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: Data(String(index).utf8)), p)
+        }
+        let all = CaptureProfile.choices(log: false)
+        XCTAssertEqual(CaptureProfile.uhd60.nextLower(in: all), CaptureProfile(.uhd, 60, .hd, 60))
+        XCTAssertEqual(CaptureProfile(.uhd, 50, .hd, 50).nextLower(in: all), CaptureProfile(.uhd, 25, .hd, 25))
+        for mode in all {
+            var current = mode
+            var seen = Set<CaptureProfile>()
+            while let next = current.nextLower(in: all) {
+                XCTAssertTrue(next.fits(under: current))
+                XCTAssertTrue(seen.insert(next).inserted)
+                XCTAssertLessThan(next, current)
+                current = next
+            }
+            let bytes = try JSONEncoder().encode(mode)
+            XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: bytes), mode)
+        }
+    }
+
     func testNativeHDPairForAllRotations() throws {
         for rotation in SensorRotation.allCases {
             let frame = try Framing(sensor: Size2(3840, 2160), rotation: rotation, profile: .hd30)
@@ -63,10 +107,10 @@ final class CaptureTests: XCTestCase {
     func testFallbackNeverIncreasesQualityOrLoops() {
         let supported: [CaptureProfile] = [.economy, .hd30, .hd60, .uhd60]
         XCTAssertEqual(CaptureProfile.uhd30.bestAvailable(in: supported), .hd30)
-        XCTAssertEqual(CaptureProfile.uhd30.nextLower(in: CaptureProfile.allCases), .hd30)
+        XCTAssertEqual(CaptureProfile.uhd30.nextLower(in: CaptureProfile.legacy), .hd30)
         XCTAssertEqual(CaptureProfile.uhd60.nextLower(in: supported), .hd60)
         XCTAssertNil(CaptureProfile.economy.nextLower(in: supported))
-        for mode in CaptureProfile.allCases {
+        for mode in CaptureProfile.legacy {
             for pressure in [LoadLevel.normal, .serious, .critical] {
                 let decision = QualityPolicy.evaluate(current: mode, supported: supported,
                                                       load: pressure, overloaded: true, lowSpace: false)
@@ -81,7 +125,7 @@ final class CaptureTests: XCTestCase {
 
     func testThermalAndStorageDecisions() {
         func decision(_ mode: CaptureProfile, _ load: LoadLevel, lowSpace: Bool = false) -> QualityDecision {
-            QualityPolicy.evaluate(current: mode, supported: CaptureProfile.allCases,
+            QualityPolicy.evaluate(current: mode, supported: CaptureProfile.legacy,
                                    load: load, overloaded: false, lowSpace: lowSpace)
         }
         XCTAssertEqual(decision(.uhd60, .normal), .keep)
@@ -103,7 +147,7 @@ final class CaptureTests: XCTestCase {
 
 extension CaptureTests {
     func testPreviewThermalCeilingDoesNotLoopOrRaiseQuality() {
-        let all = CaptureProfile.allCases
+        let all = CaptureProfile.legacy
         for profile in all {
             XCTAssertEqual(QualityPolicy.preview(current: profile, supported: all, load: .elevated), .keep)
             XCTAssertEqual(QualityPolicy.preview(current: profile, supported: all, load: .critical), .stop)
@@ -116,7 +160,7 @@ extension CaptureTests {
     }
 
     func testDiskThresholdsSeparateStartingFromClosing() {
-        for profile in CaptureProfile.allCases {
+        for profile in CaptureProfile.legacy {
             let budget = StorageBudget(profile: profile)
             XCTAssertGreaterThan(budget.minimum, budget.reserve)
             XCTAssertTrue(budget.canStart(available: budget.minimum))
@@ -140,5 +184,51 @@ extension CaptureTests {
         XCTAssertEqual(high.reserve, 413_820_000)
         XCTAssertEqual(high.minimum, 662_112_000)
         XCTAssertEqual(high.estimatedMinutes(available: high.reserve + 993_168_000), 1)
+    }
+}
+
+extension CaptureTests {
+    func testMultiCamMatchesOnceWithinHalfPeriodAndBoundsBacklog() {
+        var m = FrameMatcher<Int>()
+        XCTAssertNil(m.push(0, time: 0.000, secondary: false, fps: 30))
+        XCTAssertNil(m.push(1, time: 0.033, secondary: false, fps: 30))
+        let a = m.push(2, time: 0.040, secondary: true, fps: 30)
+        XCTAssertEqual(a?.0, 1)
+        XCTAssertEqual(a?.1, 2)
+        XCTAssertEqual(m.discarded, 1)
+        XCTAssertNil(m.push(3, time: 0.071, secondary: true, fps: 30))
+        XCTAssertEqual(m.push(4, time: 0.067, secondary: false, fps: 30)?.1, 3)
+        for n in 5...14 { XCTAssertNil(m.push(n, time: Double(n) / 30, secondary: true, fps: 30)) }
+        XCTAssertEqual(m.discarded, 8)
+        XCTAssertNil(m.push(15, time: .nan, secondary: false, fps: 30))
+        XCTAssertEqual(m.discarded, 9)
+    }
+
+    func testOlderSegmentDecodesAndRetainsExportHistory() throws {
+        var legacy = Segment(id: SegmentKey(), created: Date(), profile: .uhd30)
+        legacy.written = [.horizontal, .vertical]
+        legacy.exported[.vertical] = .saved
+        let saved = try JSONEncoder().encode(legacy)
+        var record = try XCTUnwrap(try JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        record["profile"] = 3
+        let current = try JSONDecoder().decode(Segment.self, from: JSONSerialization.data(withJSONObject: record))
+        XCTAssertEqual(current.id, legacy.id)
+        XCTAssertEqual(current.profile, .uhd30)
+        XCTAssertEqual(current.exported[.vertical], .saved)
+        XCTAssertNil(current.horizontalFrames)
+    }
+
+    func testNoSideIsRaisedByEmergencyFallback() {
+        let options = CaptureProfile.choices(log: true)
+        for mode in options {
+            let decision = QualityPolicy.preview(current: mode, supported: options, load: .serious)
+            if case let .reduce(next) = decision {
+                XCTAssertTrue(next.fits(under: mode))
+                XCTAssertEqual(next.quality, .eco)
+                XCTAssertEqual(next.log, mode.log)
+                XCTAssertFalse(next.isUHD)
+                XCTAssertLessThanOrEqual(next.fps, 30)
+            }
+        }
     }
 }

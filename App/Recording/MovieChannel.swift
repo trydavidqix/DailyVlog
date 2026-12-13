@@ -4,6 +4,7 @@ import AVFoundation
 import Darwin
 import CoreVideo
 import CoreImage
+import VideoToolbox
 
 enum RecordingError: LocalizedError {
     case capacity(String), audio(String), storage(String), camera(String), interruption(String)
@@ -33,26 +34,78 @@ final class MovieChannel: RecordingSink {
     private(set) var audioCount = 0
     private var closing = false
 
+    static func codec(_ profile: CaptureProfile, side: VideoSide) -> AVVideoCodecType {
+        profile.log || profile[side].resolution == .uhd ? .hevc : .h264
+    }
+
     static func settings(_ profile: CaptureProfile, side: VideoSide) -> [String: Any] {
         let size = side.size(for: profile)
-        let codec: AVVideoCodecType = profile.isUHD ? .hevc : .h264
-        return [
-            AVVideoCodecKey: codec, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
-            AVVideoColorPropertiesKey: [
+        let mode = profile[side]
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: mode.bitRate(profile.quality),
+            AVVideoExpectedSourceFrameRateKey: mode.fps,
+            AVVideoMaxKeyFrameIntervalKey: mode.fps * 2,
+            AVVideoAllowFrameReorderingKey: false
+        ]
+        if profile.log {
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel
+        }
+        var result: [String: Any] = [
+            AVVideoCodecKey: codec(profile, side: side),
+            AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        // Log inherits the original 10-bit Apple Log/BT.2020 attachments.
+        if !profile.log {
+            result[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
-            ],
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: profile.bitRate,
-                AVVideoExpectedSourceFrameRateKey: profile.fps,
-                AVVideoMaxKeyFrameIntervalKey: profile.fps * 2,
-                AVVideoAllowFrameReorderingKey: false
             ]
-        ]
+        }
+        return result
     }
 
-    init(url: URL, side: VideoSide, profile: CaptureProfile, microphone: MicrophoneFormat) throws {
+    static func pixelType(for profile: CaptureProfile) -> OSType {
+        profile.log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
+    /// Probe both encoders concurrently, then free them before creating AVAssetWriters.
+    /// iOS lacks AVVideoEncoderSpecificationKey. A probe cannot guarantee sustained FPS.
+    static func canPrepareEncoders(_ profile: CaptureProfile) -> Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        guard #available(iOS 17.4, *) else { return !profile.log && !profile.isUHD }
+        var opened = [VTCompressionSession]()
+        defer { opened.forEach { VTCompressionSessionInvalidate($0) } }
+        for side in VideoSide.allCases {
+            let size = side.size(for: profile)
+            let type = codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+            var candidate: VTCompressionSession?
+            let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+            let input = [kCVPixelBufferPixelFormatTypeKey as String: pixelType(for: profile)]
+            let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault,
+                width: Int32(size.width), height: Int32(size.height), codecType: type,
+                encoderSpecification: spec as CFDictionary, imageBufferAttributes: input as CFDictionary,
+                compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &candidate)
+            guard status == noErr, let session = candidate else { return false }
+            opened.append(session)
+            var settings: [String: Any] = [
+                kVTCompressionPropertyKey_RealTime as String: true,
+                kVTCompressionPropertyKey_ExpectedFrameRate as String: profile[side].fps,
+                kVTCompressionPropertyKey_AverageBitRate as String: profile[side].bitRate(profile.quality),
+                kVTCompressionPropertyKey_AllowFrameReordering as String: false
+            ]
+            if profile.log { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
+            guard VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary) == noErr,
+                  VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return false }
+        }
+        return true
+        #endif
+    }
+
+    init(url: URL, side: VideoSide, profile: CaptureProfile, microphone: MicrophoneFormat, planar: Bool = false) throws {
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw RecordingError.storage("O ficheiro de destino já existe.")
         }
@@ -75,7 +128,7 @@ final class MovieChannel: RecordingSink {
         let size = side.size(for: profile)
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video,
             sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: planar ? Self.pixelType(for: profile) : kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey as String: Int(size.width),
                 kCVPixelBufferHeightKey as String: Int(size.height),
                 kCVPixelBufferMetalCompatibilityKey as String: true,

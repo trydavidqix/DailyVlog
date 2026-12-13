@@ -1,8 +1,8 @@
 # AppCam para iPhone
 
-MVP nativo em SwiftUI, AVFoundation, Core Image e Metal. Uma câmara traseira alimenta dois vídeos MOV independentes, um horizontal 16:9 e um vertical 9:16. A gravação usa o microfone do iPhone nos dois ficheiros. Não há rede, publicidade, compras, telemetria nem marcas-d'água.
+**Versão 0.2.0, build 2.** Duas saídas independentes em 16:9 e 9:16. Usa uma objetiva, duas traseiras ou um par de câmaras frontal e traseira quando o iPhone admite essa combinação. A interface SwiftUI mostra os dois cortes lado a lado ou sobrepostos. Sem anúncios, compras internas, marcas de água ou telemetria.
 
-**AppCam 0.1.0** — [IPA Release para iPhone ARM64 compilado e verificado](Docs/IOS-BUILD.md). Os 34 testes passaram no simulador de iPhone 17 Pro com iOS 26.5. O IPA está sem assinatura. A instalação e os [ensaios físicos no iPhone 16 Pro](Docs/VALIDATION.md#protocolo-para-o-iphone-pessoal) continuam pendentes.
+A atualização usa o mesmo identificador `dev.appcam.ios` e mantém a biblioteca da 0.1.0. Instala por cima da aplicação com a mesma equipa pessoal. **Não desinstales a versão anterior** para atualizar. Consulta o [registo da primeira compilação](Docs/IOS-BUILD.md) e as [alterações da 0.2.0](Docs/V0.2.0.md).
 
 ## Compilação manual com GitHub Actions
 
@@ -17,32 +17,31 @@ O artefacto contém `AppCam-unsigned.ipa`, o respetivo SHA-256 e `Build.txt` com
 1. Num Mac com Xcode compatível com o iOS instalado no iPhone, abrir [AppCam.xcodeproj](AppCam.xcodeproj). O `Package.swift` serve apenas para testar o núcleo independente.
 2. Escolher o esquema **AppCam**. Em **Signing & Capabilities** selecionar a equipa da conta Apple e ajustar `dev.appcam.ios` caso seja necessário um identificador exclusivo. Manter a assinatura automática.
 3. Selecionar o iPhone como destino, confirmar a confiança no Mac e ativar o modo de programador se solicitado. Executar com **Run**. Não são necessários CocoaPods, pacotes externos ou geração de projeto.
-4. Autorizar câmara e microfone. O acesso para adicionar a Fotos só é pedido ao exportar. A ligação ao Apple Devices em Windows não executa o fluxo de compilação e assinatura do Xcode.
+4. Autorizar câmara e microfone. Autorizar a adição a Fotos se pretenderes guardar as duas saídas automaticamente. As permissões recusadas podem ser alteradas nas Definições do iPhone. A ligação ao Apple Devices em Windows não executa o fluxo de compilação e assinatura do Xcode.
 
 Ver [execução da app com Xcode](https://developer.apple.com/documentation/xcode/running-your-app-in-simulator-or-on-a-device). O mínimo escolhido é iOS 17, com Swift 5 e uma câmara traseira compatível com Metal. O alvo de ensaio é o iPhone 16 Pro com A18 Pro indicado pelo utilizador.
 
-## Primeira tomada
+## Utilização
 
-- Começar em **1080p · 30**. Confirmar as duas imagens e o microfone. Tocar num ponto de qualquer imagem para focar e ajustar a exposição. Usar dois dedos para zoom ou abrir **Ajustar** para zoom, EV e foco manual quando disponível.
-- O ícone da mão solicita estabilização padrão. A cor verde indica o estado ativo comunicado pela ligação. A orientação é fixada no início de cada tomada. Os indicadores, texto e molduras só aparecem na interface.
-- Tocar no círculo vermelho. **A gravar** aparece depois da primeira imagem e som aceites pelos dois destinos. Tocar no quadrado para parar e aguardar a verificação.
-- Abrir **Vídeos**. Cada vídeo pode ser reproduzido, partilhado ou copiado para Fotos separadamente. A biblioteca local usa `Documents/Captures/`. Os nomes contêm a tomada, o número da parte e o sufixo `_H.mov` ou `_V.mov`. Guardar cópias antes de desinstalar a app.
-- Tocar em **AppCam** para consultar as capacidades, o espaço, a pressão e as licenças.
+1. Escolhe **Foto** ou **Vídeo** junto do obturador. No seletor de câmaras, escolhe a objetiva ou um par. Num par, a primeira alimenta H e a segunda V. O menu dos visores alterna entre ecrã dividido e imagem sobre imagem.
+2. Toca em **H / V**. Define resolução, cadência e qualidade. Para começar, experimenta 4K horizontal e 1080p vertical a 30 FPS com o telefone deitado. Em PAL, 25 e 50 FPS dependem das câmaras selecionadas. O símbolo de expansão identifica a saída ampliada.
+3. Toca no visor para focar. Os ajustes manuais de exposição, ISO, obturador, foco e balanço de brancos afetam a objetiva principal. **2× S** assinala o recorte de resolução nativa declarado pelo formato. **2× D** significa zoom digital. O 2× utiliza a principal.
+4. Em vídeo, espera pela imagem e pelo microfone. O contador inicia após a primeira imagem e áudio aceites. A orientação fica fixa durante a tomada. Em fotografia, o botão branco guarda dois JPEG do mesmo instante da sessão.
+5. A biblioteca contém os originais em `Documents/Captures/` e `Documents/Photos/`. As duas cópias seguem automaticamente para Fotos quando permitido. Se falhar, usa a biblioteca para recuperar ou partilhar cada ficheiro.
 
 ## Qualidade e limites
 
-| Perfil de saída | Horizontal | Vertical | Codec | Débito alvo por vídeo |
-| --- | --- | --- | --- | ---: |
-| 1080p30 inicial | 1920 × 1080 | 1080 × 1920 | H.264 | 12 Mb/s |
-| 1080p60 | 1920 × 1080 | 1080 × 1920 | H.264 | 22 Mb/s |
-| 4K30 | 3840 × 2160 | 2160 × 3840 | HEVC | 38 Mb/s |
-| 4K60 | 3840 × 2160 | 2160 × 3840 | HEVC | 60 Mb/s |
-| 1080p30 Eco | 1920 × 1080 | 1080 × 1920 | H.264 | 8 Mb/s |
+| Saída | Até 30 FPS | 50 ou 60 FPS | Codec normal |
+| --- | ---: | ---: | --- |
+| 1080p | 12 Mb/s | 22 Mb/s | H.264 |
+| 4K | 38 Mb/s | 60 Mb/s | HEVC |
 
-Os perfis elegíveis dependem do formato da lente, da cadência e das definições aceites para MOV. As [especificações do iPhone 16 Pro](https://support.apple.com/en-us/121031) não demonstram o desempenho de dois codificadores simultâneos. A aplicação mede a cadência dos pares e as perdas durante a tomada.
+Alta multiplica o débito alvo por 1,35. Eco reduz o débito para dois terços e limita a atualização do visor. As cadências independentes usam divisores inteiros de uma frequência de captura comum. As combinações exatas são 24/24, 25/25, 30/30, 50/50, 60/60, 25/50, 50/25, 30/60 e 60/30 quando disponíveis.
 
-**Detalhe real** — Uma entrada 3840 × 2160 permite dois recortes Full HD sem ampliação geométrica a 1×. Para dois ficheiros 4K a mesma entrada exige ampliar um dos recortes. Com o telefone deitado, o vertical parte de cerca de 1215 × 2160 píxeis. A app assinala a saída ampliada. Estabilização, zoom e processamento do sensor também podem reduzir detalhe.
+Uma fonte 3840 × 2160 na horizontal cobre um ficheiro horizontal 4K e outro vertical 1080p. A mesma imagem fornece apenas cerca de 1215 × 2160 píxeis de detalhe para um ficheiro vertical 4K. Se rodares o telefone, trocam-se os papéis dos dois enquadramentos. Estabilização e zoom também influenciam o recorte.
 
-**Redução automática** — Uma sobrecarga persistente baixa o perfil sem subir a cadência. A pressão térmica elevada privilegia o modo Eco. Cada mudança fecha o par e abre outra parte da mesma tomada. Pode haver uma pausa entre partes. Pressão crítica, espaço insuficiente, falha do microfone ou interrupção podem terminar a gravação. Os originais recuperáveis são preservados.
+A captura contínua depende das condições do dispositivo. Em sobrecarga, a aplicação reduz o perfil, fecha o par e abre outra parte, com uma possível pausa. Pressão crítica, falta de espaço ou perda do microfone podem interromper a tomada. A relação de aspeto dos ficheiros mantém-se em qualquer disposição do visor.
 
-Mais detalhes em [arquitetura e alterações](Docs/IMPLEMENTATION.md), [origem do código](Docs/PROVENANCE.md) e [avisos de licença](Resources/ThirdPartyNotices.txt).
+## Validação
+
+Usa `swift test` para o núcleo e `bash Scripts/test-simulator.sh` para os testes iOS num Mac com Xcode. O [protocolo específico da 0.2.0](Docs/V0.2.0.md) distingue a execução física da verificação com imagens e áudio sintéticos. Consulta a [proveniência](Docs/PROVENANCE.md) e as [licenças](Resources/ThirdPartyNotices.txt).

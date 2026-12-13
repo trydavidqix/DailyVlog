@@ -6,6 +6,17 @@ import XCTest
 #endif
 
 final class TakeTests: XCTestCase {
+    func testLossesIncludeSilentSensorGapsWithoutCountingTheSameDropTwice() {
+        var segment = Segment(id: SegmentKey(), created: Date(), profile: .mixed30)
+        segment.rejectedPairs = 2
+        segment.cameraLosses = 3
+        XCTAssertEqual(segment.lossCount, 5)
+        segment.sourceGaps = 3
+        XCTAssertEqual(segment.lossCount, 5)
+        segment.sourceGaps = 5
+        XCTAssertEqual(segment.lossCount, 7)
+    }
+
     func testPartNamesNeverCollide() throws {
         let start = SegmentKey()
         let next = start.next

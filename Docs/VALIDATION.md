@@ -1,5 +1,8 @@
 # Verificação do MVP
 
+> Registo histórico da versão 0.1.0. Para os controlos, formatos e validações atuais consulta [AppCam 0.2.0](V0.2.0.md).
+
+
 ## Compilação e testes de 13 de dezembro de 2026
 
 A [execução do GitHub Actions](IOS-BUILD.md) compilou e validou o IPA Release para iPhone. A suíte de Debug no simulador de iPhone 17 Pro, iOS 26.5, concluiu os 34 testes sem falhas nem casos ignorados. Os testes de câmara no iPhone 16 Pro continuam pendentes.

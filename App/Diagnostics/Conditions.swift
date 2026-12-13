@@ -7,6 +7,12 @@ struct Conditions {
     var availableBytes: Int64?
     var stabilized = false
     var rotation: SensorRotation = .right
+    var secondaryRotation: SensorRotation?
+    var hardwareCost: Float?
+    var pressureCost: Float?
+    var iso: Float = 0
+    var shutter: Double = 0
+    var kelvin: Float = 0
     var load: LoadLevel { max(system, camera) }
 
     var caption: String {

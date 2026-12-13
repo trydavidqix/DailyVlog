@@ -3,6 +3,8 @@
 import AVFoundation
 import Photos
 import Combine
+import CoreImage
+import ImageIO
 
 enum SegmentFiles {
     static var directory: URL {
@@ -96,7 +98,7 @@ actor SegmentStore {
     func inspect(_ original: Segment) async -> Segment {
         var result = original
         result.playable = []
-        let tolerance = 1.0 / Double(original.profile?.fps ?? 30) + 0.002
+        let tolerance = 1.0 / Double(original.profile?.minimumFPS ?? 30) + 0.002
         var durations: [Double] = []
         for side in VideoSide.allCases {
             let url = SegmentFiles.url(original.id, side)
@@ -113,13 +115,22 @@ actor SegmentStore {
                     throw RecordingError.storage("Pista de vídeo inválida.")
                 }
                 let size = try await video.load(.naturalSize)
+                if #available(iOS 17.2, *), original.profile?.log == true {
+                    let descriptions = try await video.load(.formatDescriptions)
+                    let verified = descriptions.contains { description in
+                        guard let flag = CMFormatDescriptionGetExtension(description,
+                                extensionKey: kCMFormatDescriptionExtension_LogTransferFunction) else { return false }
+                        return CFEqual(flag, kCVImageBufferLogTransferFunction_AppleLog)
+                    }
+                    if !verified { result.note("Metadados Apple Log por confirmar em \(side.ratio).") }
+                }
                 if let profile = original.profile {
                     let expected = side.size(for: profile)
                     if size.width != expected.width || size.height != expected.height {
                         result.note("Dimensões inesperadas em \(side.ratio).")
                     }
                 }
-                guard try Self.readsFirstFrame(asset, track: video, video: true) else {
+                guard try Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.log == true) else {
                     throw RecordingError.storage("O primeiro fotograma não é legível.")
                 }
                 result.playable.append(side)
@@ -149,10 +160,10 @@ actor SegmentStore {
         return result
     }
 
-    private static func readsFirstFrame(_ asset: AVAsset, track: AVAssetTrack, video: Bool) throws -> Bool {
+    private static func readsFirstFrame(_ asset: AVAsset, track: AVAssetTrack, video: Bool, log: Bool = false) throws -> Bool {
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = video
-            ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+            ? [kCVPixelBufferPixelFormatTypeKey as String: log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
             : [AVFormatIDKey: kAudioFormatLinearPCM]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         output.alwaysCopiesSampleData = false
@@ -162,6 +173,27 @@ actor SegmentStore {
         defer { reader.cancelReading() }
         guard let sample = output.copyNextSampleBuffer() else { return false }
         return CMSampleBufferDataIsReady(sample) && CMSampleBufferGetNumSamples(sample) > 0
+    }
+
+    /// One PhotoKit transaction adds both resources. Pending is durable before
+    /// Photos is called, so recovery after termination cannot add duplicates.
+    func autoExport(_ input: Segment) async -> Bool {
+        guard input.playable.count == 2, input.exported.values.allSatisfy({ $0 == .local }),
+              PhotoDelivery.allowed else { return false }
+        var copy = input
+        let paths = VideoSide.allCases.map { SegmentFiles.url(copy.id, $0) }
+        for side in VideoSide.allCases { copy.exported[side] = .pending }
+        do { try SegmentFiles.persist(copy) } catch { return false }
+        do {
+            try await PhotoDelivery.save(paths, type: .video, created: input.created)
+        } catch {
+            for side in VideoSide.allCases { copy.exported[side] = .local }
+            try? SegmentFiles.persist(copy)
+            return false
+        }
+        for side in VideoSide.allCases { copy.exported[side] = .saved }
+        do { try SegmentFiles.persist(copy) } catch { return false }
+        return true
     }
 
     func setPhotoState(id: SegmentKey, side: VideoSide, state: PhotoState) throws -> Segment {
@@ -175,16 +207,86 @@ actor SegmentStore {
     }
 }
 
+enum PhotoDelivery {
+    static var allowed: Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        return status == .authorized || status == .limited
+    }
+
+    static func requestOnce() async {
+        if PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined {
+            _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        }
+    }
+
+    static func save(_ urls: [URL], type: PHAssetResourceType, created: Date) async throws {
+        guard allowed else { throw RecordingError.storage("Sem autorização para adicionar a Fotos.") }
+        try await PHPhotoLibrary.shared().performChanges {
+            for url in urls {
+                let request = PHAssetCreationRequest.forAsset()
+                request.creationDate = created
+                let options = PHAssetResourceCreationOptions()
+                options.shouldMoveFile = false
+                request.addResource(with: type, fileURL: url, options: options)
+            }
+        }
+    }
+}
+
+/// A still is a matched camera instant, never a screenshot of the preview.
+/// Keep local JPEGs so denied Photos access and interrupted writes are recoverable.
+actor StillStore {
+    static let shared = StillStore()
+    private var directory: URL { URL.documentsDirectory.appendingPathComponent("Photos", isDirectory: true) }
+
+    func files() -> [URL] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { $0.pathExtension == "jpg" && $0.lastPathComponent.hasPrefix("AppCam_") }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    func capture(_ frame: PreviewFrame, using renderer: ImageRenderer, date: Date) async -> String {
+        var urls = [URL]()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let prefix = "AppCam_\(Int(date.timeIntervalSince1970))_\(UUID().uuidString)"
+            for side in VideoSide.allCases {
+                let path = directory.appendingPathComponent(prefix + "_\(side.id).jpg")
+                let options: [CIImageRepresentationOption: Any] = [
+                    CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.96
+                ]
+                guard let data = renderer.context.jpegRepresentation(of: frame[side], colorSpace: renderer.colorSpace,
+                                                                       options: options) else {
+                    throw RecordingError.storage("Falha ao criar a foto \(side.ratio).")
+                }
+                try data.write(to: path, options: [.atomic])
+                urls.append(path)
+            }
+        } catch {
+            return "Guardadas \(urls.count) de 2 fotos locais. \(error.localizedDescription)"
+        }
+        do {
+            try await PhotoDelivery.save(urls, type: .photo, created: date)
+            return "Duas fotos guardadas em Fotos e na app."
+        } catch {
+            return "Duas fotos na biblioteca da app. Confere a permissão de Fotos e o espaço livre."
+        }
+    }
+}
+
 @MainActor
 final class MediaLibrary: ObservableObject {
     @Published private(set) var segments: [Segment] = []
     @Published private(set) var busy = false
+    @Published private(set) var stills: [URL] = []
     @Published var message: String?
 
     func reload() async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        stills = await StillStore.shared.files()
         do { segments = try await SegmentStore.shared.load() }
         catch { message = "Não foi possível ler a biblioteca. \(error.localizedDescription)" }
     }
@@ -199,8 +301,8 @@ final class MediaLibrary: ObservableObject {
         }
         busy = true
         defer { busy = false }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else {
+        await PhotoDelivery.requestOnce()
+        guard PhotoDelivery.allowed else {
             message = "A cópia ficou na app. Autoriza a adição a Fotos ou usa Partilhar."
             return
         }

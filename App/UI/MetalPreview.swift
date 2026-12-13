@@ -75,7 +75,7 @@ struct MetalPreview: UIViewRepresentable {
         }
         @objc func tapped(_ recognizer: UITapGestureRecognizer) {
             if let point = point(recognizer), let frame = parent.feed.snapshot(),
-               let devicePoint = frame.framing.devicePoint(for: point, side: parent.side) {
+               let devicePoint = frame.geometry(parent.side).devicePoint(for: point, side: parent.side) {
                 parent.tap(point, devicePoint)
             }
         }

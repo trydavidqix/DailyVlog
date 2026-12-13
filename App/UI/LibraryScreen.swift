@@ -19,12 +19,31 @@ struct LibraryScreen: View {
     var body: some View {
         NavigationStack {
             Group {
-                if library.busy && library.segments.isEmpty { ProgressView("A verificar os vídeos") }
-                else if library.segments.isEmpty {
-                    ContentUnavailableView("Sem vídeos", systemImage: "rectangle.stack",
-                                           description: Text("Cada tomada guarda dois vídeos independentes nesta app."))
+                if library.busy && library.segments.isEmpty && library.stills.isEmpty { ProgressView("A verificar os vídeos") }
+                else if library.segments.isEmpty && library.stills.isEmpty {
+                    ContentUnavailableView("Sem capturas", systemImage: "rectangle.stack",
+                                           description: Text("Os dois enquadramentos de cada captura ficam aqui."))
                 } else {
                     List {
+                        if !library.stills.isEmpty {
+                            Section("Fotos locais") {
+                                ForEach(library.stills, id: \.self) { url in
+                                    HStack {
+                                        let side = url.lastPathComponent.hasSuffix("_H.jpg") ? VideoSide.horizontal : .vertical
+                                        NavigationLink {
+                                            StillPreview(url: url)
+                                        } label: {
+                                            Label(side.label, systemImage: "photo")
+                                            if let stamp = url.lastPathComponent.split(separator: "_").dropFirst().first,
+                                               let date = Double(stamp) {
+                                                Text(Date(timeIntervalSince1970: date).formatted(date: .abbreviated, time: .standard))
+                                                    .font(.caption).foregroundStyle(Palette.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         ForEach(orderedTakes, id: \.self) { take in
                             let parts = library.segments.filter { $0.id.take == take }
                                 .sorted { $0.id.number < $1.id.number }
@@ -49,7 +68,7 @@ struct LibraryScreen: View {
                     .background(Palette.base)
                 }
             }
-            .navigationTitle("Vídeos")
+            .navigationTitle("Biblioteca")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Concluído") { dismiss() }.disabled(library.busy)
@@ -113,7 +132,13 @@ struct LibraryScreen: View {
     }
 
     private func technicalSummary(_ item: Segment) -> String {
-        var values = [String(format: "%.1f FPS", item.effectiveFPS), "\(item.lossCount) perdas detetadas"]
+        var values = [String(format: "H %.1f · V %.1f FPS", item.effectiveHorizontalFPS, item.effectiveVerticalFPS),
+                      "\(item.lossCount) perdas detetadas"]
+        if let route = item.cameraMode { values.append(route) }
+        if item.lossCount > 0 {
+            values.append("Sensor \(item.sensorLosses) · GPU \(item.droppedByGPU ?? 0) · Gravador \(item.droppedByEncoder ?? item.rejectedPairs)")
+        }
+        if let gaps = item.sourceGaps, gaps > 0 { values.append("\(gaps) intervalos em falta no relógio") }
         if item.discontinuity { values.append("Descontinuidade") }
         if let source = item.actualSource { values.append("Fonte \(source)") }
         if let scaled = item.scaledSide { values.append("\(scaled.label) ampliado") }
@@ -146,6 +171,20 @@ struct LibraryScreen: View {
             }.accessibilityLabel("Partilhar \(side.label)")
         }
         .buttonStyle(.borderless)
+    }
+}
+
+private struct StillPreview: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { ContentUnavailableView("Foto indisponível", systemImage: "photo") }
+        }
+        .onAppear { image = UIImage(contentsOfFile: url.path) }
+        .toolbar { ToolbarItem(placement: .primaryAction) { ShareLink(item: url) } }
     }
 }
 
@@ -189,27 +228,38 @@ struct CameraDetails: View {
             List {
                 Section("Sessão atual") {
                     LabeledContent("Entrada", value: state.sourceSize ?? "A verificar")
-                    LabeledContent("Saída", value: state.profile.label + " FPS")
-                    LabeledContent("Vídeo", value: state.profile.isUHD ? "HEVC · SDR" : "H.264 · SDR")
+                    LabeledContent("Câmaras", value: state.route.label)
+                    LabeledContent("Saída", value: state.profile.label)
+                    if state.kind == .video {
+                        ForEach(VideoSide.allCases) { side in
+                            let codec = MovieChannel.codec(state.profile, side: side) == .hevc ? "HEVC" : "H.264"
+                            LabeledContent(side.ratio, value: codec + (state.profile.log ? " · Apple Log 10 bits" : " · SDR"))
+                        }
+                    } else { LabeledContent("Foto", value: "JPEG · sRGB") }
                     LabeledContent("Som", value: state.audioReady ? "Microfone · AAC" : "Indisponível")
                     LabeledContent("Estabilização", value: state.conditions.stabilized ? "Padrão" : "Inativa")
                     LabeledContent("Pressão", value: state.conditions.caption)
+                    if let hw = state.conditions.hardwareCost, let pressure = state.conditions.pressureCost {
+                        LabeledContent("Custo MultiCam", value: String(format: "%.0f%%", hw * 100))
+                        LabeledContent("Pressão estimada", value: String(format: "%.0f%%", pressure * 100))
+                    }
+                    if let detail = state.lossDetail {
+                        LabeledContent("Última parte", value: String(format: "H %.1f · V %.1f FPS", state.horizontalFPS, state.verticalFPS))
+                        Text(detail)
+                    }
                     if let space = state.conditions.availableBytes {
                         LabeledContent("Espaço disponível",
                                        value: ByteCountFormatter.string(fromByteCount: space, countStyle: .file))
                     }
                 }
                 Section("Perfis da câmara") {
-                    ForEach(CaptureProfile.selectable) { profile in
-                        LabeledContent(profile.label + " FPS",
-                                       value: state.capabilities.profiles.contains(profile) ? "Elegível" : "Indisponível")
-                    }
+                    Text("No seletor da objetiva principal, 2× S indica um recorte com resolução nativa do sensor. 2× D é zoom digital. O iPhone decide quais as objetivas e pares disponíveis.")
                     Text("O desempenho simultâneo é medido ao gravar. Se faltar capacidade, a app fecha os dois vídeos e continua numa nova parte. Pode haver uma pausa.")
                     Text("Uma fonte 4K não contém dois recortes 4K nativos perpendiculares. O símbolo de expansão identifica a saída ampliada. A orientação fica fixa durante a tomada.")
-                    Text("O modo Eco reduz o débito e utiliza uma entrada 1080p. A qualidade máxima não é reposta durante a mesma tomada.")
+                    Text("O modo Eco reduz o débito e usa uma entrada 1080p quando ambas as saídas são HD. A qualidade máxima não é reposta durante a mesma tomada.")
                 }.font(.subheadline)
                 Section("Privacidade") {
-                    Text("Os originais ficam na app. Só são copiados para Fotos ou partilhados quando o pedires.")
+                    Text("Os originais ficam na app. As duas saídas são adicionadas automaticamente a Fotos com a tua autorização. A app não lê a galeria.")
                     NavigationLink("Licenças e atribuições") { NoticesView() }
                 }
             }
