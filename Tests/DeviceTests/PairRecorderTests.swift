@@ -1,0 +1,307 @@
+// Based on HorizonCamera PipelineTests.swift · MIT · ce39bdee44.
+import XCTest
+import AVFoundation
+import CoreImage
+import Metal
+import AudioToolbox
+import ImageIO
+@testable import AppCam
+
+final class PairRecorderTests: XCTestCase {
+    private func makeRenderer() throws -> ImageRenderer {
+        guard let renderer = ImageRenderer() else { throw XCTSkip("Este ensaio requer Metal.") }
+        return renderer
+    }
+    private func pattern(width: Double, height: Double) -> CIImage {
+        let bounds = CGRect(x:0,y:0,width:width,height:height)
+        var image = CIImage(color:CIColor(red:0.08,green:0.12,blue:0.20)).cropped(to:bounds)
+        let colors = [CIColor(red:0.9,green:0.1,blue:0.1), CIColor(red:0.1,green:0.8,blue:0.2),
+                      CIColor(red:0.1,green:0.2,blue:0.9), CIColor(red:0.9,green:0.8,blue:0.1)]
+        for row in 0..<2 {
+            for column in 0..<2 {
+                let rect = CGRect(x:Double(column)*width/2,y:Double(row)*height/2,width:width/2,height:height/2)
+                image = CIImage(color:colors[row*2+column]).cropped(to:rect).composited(over:image)
+            }
+        }
+        return image.cropped(to:bounds)
+    }
+    private func pixel(_ image:CIImage, _ point:Point2, renderer:ImageRenderer) -> [UInt8] {
+        var bytes = [UInt8](repeating:0,count:4)
+        bytes.withUnsafeMutableBytes { memory in
+            renderer.context.render(image,toBitmap:memory.baseAddress!,rowBytes:4,
+                bounds:CGRect(x:floor(point.x),y:floor(point.y),width:1,height:1),
+                format:.RGBA8,colorSpace:renderer.colorSpace)
+        }
+        return bytes
+    }
+    private func audioPacket(pts:Double,index:Int) throws -> CMSampleBuffer {
+        let count = 1600
+        var asbd = AudioStreamBasicDescription(mSampleRate:48000,mFormatID:kAudioFormatLinearPCM,
+            mFormatFlags:kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,mBytesPerPacket:4,
+            mFramesPerPacket:1,mBytesPerFrame:4,mChannelsPerFrame:1,mBitsPerChannel:32,mReserved:0)
+        var format: CMAudioFormatDescription?
+        XCTAssertEqual(CMAudioFormatDescriptionCreate(allocator:kCFAllocatorDefault,asbd:&asbd,
+            layoutSize:0,layout:nil,magicCookieSize:0,magicCookie:nil,extensions:nil,formatDescriptionOut:&format),noErr)
+        var block: CMBlockBuffer?
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,
+            blockLength:count*4,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,
+            dataLength:count*4,flags:0,blockBufferOut:&block),noErr)
+        let data: [Float] = (0..<count).map { (sample: Int) -> Float in
+            let sampleIndex = index * count + sample
+            let position = Double(sampleIndex)
+            let phase: Double = position * 2.0 * Double.pi * 440.0 / 48_000.0
+            return Float(sin(phase) * 0.2)
+        }
+        let payload = try XCTUnwrap(block)
+        let status = data.withUnsafeBytes { bytes in
+            CMBlockBufferReplaceDataBytes(with:bytes.baseAddress!,blockBuffer:payload,offsetIntoDestination:0,dataLength:bytes.count)
+        }
+        XCTAssertEqual(status,noErr)
+        var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:48000),
+            presentationTimeStamp:CMTime(seconds:pts,preferredTimescale:48000),decodeTimeStamp:.invalid)
+        var sampleSize = 4
+        var result: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,
+            sampleCount:count,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,
+            sampleSizeArray:&sampleSize,sampleBufferOut:&result),noErr)
+        return try XCTUnwrap(result)
+    }
+
+    func testPCMWindowHasNoRollingBoundaryLoss() throws {
+        let packet = try audioPacket(pts: 100, index: 0)
+        var audio = try AudioPipeline(format: MicrophoneFormat(packet))
+        try audio.enqueue(packet)
+        let t0 = CMTime(value: 4_800_100, timescale: 48_000)
+        let watermark = CMTime(value: 4_800_900, timescale: 48_000)
+        var copies: [CMSampleBuffer] = []
+        XCTAssertTrue(try audio.drain(from: t0, through: watermark, final: false, ready: { true },
+                                      write: { copies.append($0) }))
+        XCTAssertTrue(copies.isEmpty)
+        XCTAssertFalse(try audio.drain(from: t0, through: watermark, final: true, ready: { false },
+                                       write: { copies.append($0) }))
+        XCTAssertTrue(try audio.drain(from: t0, through: watermark, final: true, ready: { true },
+                                      write: { copies.append($0) }))
+        let first = try XCTUnwrap(copies.first)
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(first), t0)
+        XCTAssertEqual(CMSampleBufferGetNumSamples(first), 800)
+        XCTAssertEqual(audio.writtenUntil, watermark)
+    }
+
+    func testAudioBacklogIsBounded() throws {
+        let packet = try audioPacket(pts: 100, index: 0)
+        var audio = try AudioPipeline(format: MicrophoneFormat(packet))
+        for i in 0..<22 {
+            try audio.enqueue(audioPacket(pts: 100 + Double(i) / 30, index: i))
+        }
+        let excess = try audioPacket(pts: 100 + 22.0 / 30, index: 22)
+        XCTAssertThrowsError(try audio.enqueue(excess))
+    }
+
+    func testEmptyPairDoesNotReportSuccess() async throws {
+        let renderer = try makeRenderer()
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = DispatchQueue(label: "appcam.tests.empty")
+        let recorder = try PairRecorder(key: SegmentKey(), directory: folder, profile: .hd30,
+                                        firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue)
+        let item = await finish(recorder, queue: queue)
+        XCTAssertTrue(item.written.isEmpty)
+        XCTAssertFalse(item.isComplete)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
+    func testSimultaneousMoviesAtNonzeroTime() async throws {
+        let renderer = try makeRenderer()
+        let queue = DispatchQueue(label: "appcam.tests.pair")
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SegmentKey()
+        let recorder = try PairRecorder(key: key, directory: folder, profile: .hd30,
+                                        firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue)
+        let base = pattern(width: 3840, height: 2160)
+        // A stabilized callback can deliver a pre-take picture after audio.
+        let early = try renderer.compose(base, rotation: .up, profile: .hd30)
+        try queue.sync {
+            try recorder.receiveVideo(early, at: CMTime(value: 2999, timescale: 30),
+                                      duration: CMTime(value: 1, timescale: 30))
+            XCTAssertFalse(recorder.hasVideo)
+        }
+        let count = 18
+        for index in 0..<count {
+            let time = CMTime(value: Int64(3000 + index), timescale: 30)
+            let mark = CIImage(color: index.isMultiple(of: 2) ? .white : .black)
+                .cropped(to: CGRect(x: 1800, y: 960, width: 240, height: 240))
+            let frame = try renderer.compose(mark.composited(over: base), rotation: .up, profile: .hd30)
+            let packet = try audioPacket(pts: time.seconds, index: index)
+            try queue.sync {
+                if index > 0 { try recorder.receiveAudio(packet) }
+                try recorder.receiveVideo(frame, at: time, duration: CMTime(value: 1, timescale: 30))
+                XCTAssertEqual(recorder.segment.pairs, index + 1)
+            }
+            // Offline input is paced to exercise the real-time AVAssetWriter inputs.
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let result = await finish(recorder, queue: queue)
+        XCTAssertEqual(Set(result.written), Set(VideoSide.allCases))
+        XCTAssertEqual(result.pairs, count)
+        XCTAssertEqual(result.soundPackets, count)
+        XCTAssertTrue(result.issues.isEmpty, result.issues.description)
+        XCTAssertEqual(result.duration, 0.6, accuracy: 1.0 / 60_000)
+        var timelines: [[CMTime]] = []
+        for side in VideoSide.allCases {
+            let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            XCTAssertEqual(videoTracks.count, 1)
+            XCTAssertEqual(audioTracks.count, 1)
+            let video = try XCTUnwrap(videoTracks.first)
+            let audio = try XCTUnwrap(audioTracks.first)
+            let size = try await video.load(.naturalSize)
+            let target = side.size(for: .hd30)
+            XCTAssertEqual(size, CGSize(width: target.width, height: target.height))
+            let sound = try await audio.load(.timeRange)
+            let picture = try await video.load(.timeRange)
+            XCTAssertEqual(picture.start.seconds, 0, accuracy: 0.001)
+            XCTAssertEqual(sound.start.seconds, picture.start.seconds, accuracy: 1.0 / 30)
+            XCTAssertEqual(sound.end.seconds, picture.end.seconds, accuracy: 1.0 / 30)
+            let times = try decodedTimes(asset: asset, track: video, side: side, renderer: renderer)
+            XCTAssertEqual(times.count, count)
+            timelines.append(times)
+            try verifySound(asset: asset, track: audio)
+        }
+        XCTAssertEqual(timelines.first, timelines.last)
+    }
+
+    private func decodedTimes(asset: AVAsset, track: AVAssetTrack, side: VideoSide,
+                              renderer: ImageRenderer) throws -> [CMTime] {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        guard reader.canAdd(output) else { throw RecordingError.camera("Sem leitor de vídeo.") }
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var times: [CMTime] = []
+        while let sample = output.copyNextSampleBuffer() {
+            let pixels = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+            let image = CIImage(cvPixelBuffer: pixels)
+            let center = side.size(for: .hd30).center
+            let rgba = pixel(image, center, renderer: renderer)
+            if times.count.isMultiple(of: 2) { XCTAssertGreaterThan(rgba[0], 200) }
+            else { XCTAssertLessThan(rgba[0], 45) }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            XCTAssertEqual(pts.seconds, Double(times.count) / 30, accuracy: 1.0 / 60_000)
+            times.append(pts)
+        }
+        XCTAssertEqual(reader.status, .completed)
+        return times
+    }
+
+    private func verifySound(asset: AVAsset, track: AVAssetTrack) throws {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw RecordingError.audio("Sem leitor de som.") }
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var peak = 0
+        var sampleCount = 0
+        while let packet = output.copyNextSampleBuffer() {
+            let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(packet))
+            let bytes = CMBlockBufferGetDataLength(block)
+            var pcm = [Int16](repeating: 0, count: bytes / 2)
+            let code = pcm.withUnsafeMutableBytes { region in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes, destination: region.baseAddress!)
+            }
+            XCTAssertEqual(code, noErr)
+            peak = max(peak, pcm.map { abs(Int($0)) }.max() ?? 0)
+            sampleCount += pcm.count
+        }
+        XCTAssertGreaterThan(peak, 1_000)
+        XCTAssertEqual(Double(sampleCount) / 48_000, 0.6, accuracy: 1.0 / 30)
+        XCTAssertEqual(reader.status, .completed)
+    }
+
+    private func finish(_ recorder: PairRecorder, queue: DispatchQueue) async -> Segment {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                recorder.finish(reason: nil, problem: nil) { continuation.resume(returning: $0) }
+            }
+        }
+    }
+
+    private func makeDirectory() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+}
+
+extension PairRecorderTests {
+    func testOverlappingPacketSplitsAtPreviousExclusiveEnd() throws {
+        let first = try audioPacket(pts: 100, index: 0)
+        let second = try audioPacket(pts: 100 + 1552.0 / 48_000, index: 1)
+        var audio = try AudioPipeline(format: MicrophoneFormat(first))
+        try audio.enqueue(first)
+        try audio.enqueue(second)
+        var sizes = [Int]()
+        let begin = CMTime(value: 4_800_000, timescale: 48_000)
+        let end = CMTime(value: 4_803_152, timescale: 48_000)
+        XCTAssertTrue(try audio.drain(from: begin, through: end, final: true,
+                                      ready: { true }, write: { sizes.append(CMSampleBufferGetNumSamples($0)) }))
+        XCTAssertEqual(sizes, [1600, 1552])
+        XCTAssertEqual(audio.writtenUntil, end)
+        XCTAssertThrowsError(try audio.enqueue(second))
+    }
+
+    func testQuadrantsSurviveAllOrientationsInBothCrops() throws {
+        let renderer = try makeRenderer()
+        let input = pattern(width: 3840, height: 2160)
+        // Lower left, lower right, upper left, upper right. No preview mirroring.
+        let colors: [[UInt8]] = [[230, 26, 26], [26, 204, 51], [26, 51, 230], [230, 204, 26]]
+        let permutations: [SensorRotation: [Int]] = [
+            .up: [0, 1, 2, 3], .right: [1, 3, 0, 2], .down: [3, 2, 1, 0], .left: [2, 0, 3, 1]
+        ]
+        for (rotation, order) in permutations {
+            let frame = try renderer.compose(input, rotation: rotation, profile: .hd30)
+            for side in VideoSide.allCases {
+                let output = frame[side]
+                let size = side.size(for: .hd30)
+                XCTAssertEqual(output.extent, CGRect(x: 0, y: 0, width: size.width, height: size.height))
+                for i in 0..<4 {
+                    let p = Point2(size.width * (i % 2 == 0 ? 0.25 : 0.75), size.height * (i < 2 ? 0.25 : 0.75))
+                    let actual = pixel(output, p, renderer: renderer)
+                    for component in 0..<3 {
+                        XCTAssertEqual(Double(actual[component]), Double(colors[order[i]][component]), accuracy: 10)
+                    }
+                }
+            }
+        }
+    }
+
+    func testRepeatedFinishDeliversSameResultOncePerCaller() async throws {
+        let renderer = try makeRenderer()
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = DispatchQueue(label: "appcam.tests.finish")
+        let key = SegmentKey()
+        let recorder = try PairRecorder(key: key, directory: folder, profile: .hd30,
+                                        firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue)
+        let callbacks = expectation(description: "Both callers receive a result")
+        callbacks.expectedFulfillmentCount = 2
+        callbacks.assertForOverFulfill = true
+        queue.async {
+            for _ in 0..<2 {
+                recorder.finish(reason: "Teste", problem: nil) { receipt in
+                    XCTAssertEqual(receipt.id, key)
+                    XCTAssertFalse(receipt.isComplete)
+                    callbacks.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [callbacks], timeout: 5)
+    }
+}

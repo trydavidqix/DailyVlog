@@ -1,0 +1,114 @@
+import SwiftUI
+import AVFoundation
+import UIKit
+import Combine
+
+@main
+struct AppCamApp: App {
+    var body: some Scene {
+        WindowGroup {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
+                ProcessInfo.processInfo.arguments.contains("-AppCamTesting") {
+                Color.black
+            } else {
+                CameraScreen()
+                    .preferredColorScheme(.dark)
+                    .tint(Palette.mint)
+            }
+        }
+    }
+}
+
+@MainActor
+final class CameraModel: ObservableObject {
+    @Published private(set) var state = CameraState()
+    @Published private(set) var permissionDenied = false
+    @Published var libraryOpen = false
+    @Published var infoOpen = false
+    let renderer = ImageRenderer()
+    let feed = PreviewFeed()
+    private(set) var engine: CaptureEngine?
+    private var requesting = false
+    private var active = false
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        guard let renderer else {
+            state.phase = .failed
+            state.message = "O processamento Metal não está disponível."
+            return
+        }
+        engine = CaptureEngine(renderer: renderer, feed: feed) { [weak self] value in
+            self?.receive(value)
+        }
+    }
+
+    private func receive(_ value: CameraState) {
+        state = value
+        UIApplication.shared.isIdleTimerDisabled = active && !libraryOpen && value.phase.isBusy
+        if value.phase.isBusy { requestBackgroundTime() }
+        else { endBackgroundTask() }
+    }
+
+    func resume() {
+        active = true
+        guard engine != nil, !requesting, !libraryOpen else { return }
+        requesting = true
+        Task {
+            defer { requesting = false }
+            let camera = await Self.permission(.video)
+            let microphone = camera ? await Self.permission(.audio) : false
+            guard active, !libraryOpen else { return }
+            permissionDenied = !camera || !microphone
+            guard !permissionDenied else {
+                state.phase = .failed
+                state.message = "Ativa a câmara e o microfone nas Definições para gravar os dois vídeos com som."
+                return
+            }
+            engine?.activate()
+        }
+    }
+
+    private static func permission(_ media: AVMediaType) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: media) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: media)
+        default: return false
+        }
+    }
+
+    func enterBackground() {
+        active = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        if state.phase.isBusy { requestBackgroundTime() }
+        engine?.suspend()
+    }
+
+    private func requestBackgroundTime() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Fechar AppCam") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    func openLibrary() {
+        guard !state.phase.isBusy else { return }
+        engine?.suspend()
+        libraryOpen = true
+    }
+
+    func libraryDismissed() {
+        if active { resume() }
+    }
+
+    func toggleRecording() {
+        if state.phase.canStop { engine?.stopRecording() }
+        else if state.canStart { engine?.record() }
+    }
+}

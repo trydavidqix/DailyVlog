@@ -1,0 +1,59 @@
+import Foundation
+
+struct SegmentKey: Codable, Hashable, Sendable {
+    let take: UUID
+    let number: Int
+
+    var name: String { "AppCam_\(take.uuidString)_\(number)" }
+
+    init(take: UUID = UUID(), number: Int = 1) {
+        self.take = take
+        self.number = number
+    }
+
+    init?(name: String) {
+        let parts = name.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "AppCam", let id = UUID(uuidString: String(parts[1])),
+              let n = Int(parts[2]), n > 0 else { return nil }
+        self.init(take: id, number: n)
+        guard self.name == name else { return nil }
+    }
+
+    func videoName(_ side: VideoSide) -> String { "\(name)_\(side.rawValue).mov" }
+    var next: SegmentKey { SegmentKey(take: take, number: number + 1) }
+}
+
+enum PhotoState: String, Codable, Sendable { case local, pending, saved, uncertain }
+
+/// Persistent receipt. A writable MOV is only a candidate until it has been
+/// reopened and its video and audio tracks have been checked individually.
+struct Segment: Codable, Identifiable, Sendable {
+    let id: SegmentKey
+    let created: Date
+    let profile: CaptureProfile?
+    var written: [VideoSide] = []
+    var playable: [VideoSide] = []
+    var duration = 0.0
+    var pairs = 0
+    var cameraLosses = 0
+    var rejectedPairs = 0
+    var discontinuity = false
+    var soundPackets = 0
+    var scaledSide: VideoSide?
+    var actualSource: String?
+    var reason: String?
+    var issues: [String] = []
+    var exported: [VideoSide: PhotoState] = [:]
+    var inspected = false
+
+    var isComplete: Bool {
+        inspected && pairs > 0 && soundPackets > 0 && issues.isEmpty &&
+        VideoSide.allCases.allSatisfy { written.contains($0) && playable.contains($0) }
+    }
+    var lossCount: Int { cameraLosses + rejectedPairs }
+    var effectiveFPS: Double { duration > 0 ? Double(pairs) / duration : 0 }
+
+    mutating func note(_ problem: String) {
+        if !issues.contains(problem) { issues.append(problem) }
+    }
+}
