@@ -4,6 +4,26 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+/// Compressed AVAssetReader outputs also carry empty edit markers (see
+/// AVAssetReaderOutput.h). Only media samples have a presentation timestamp.
+enum VideoSampleTimes {
+    static func forEach(in buffer: CMSampleBuffer, _ visit: (Double) -> Void) throws {
+        let count = CMSampleBufferGetNumSamples(buffer)
+        guard count > 0 else { return }
+        guard CMSampleBufferDataIsReady(buffer) else {
+            throw RecordingError.storage("Amostra de vídeo indisponível.")
+        }
+        for index in 0..<count {
+            var info = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+            guard CMSampleBufferGetSampleTimingInfo(buffer, at: index, timingInfoOut: &info) == noErr,
+                  info.presentationTimeStamp.isNumeric, info.presentationTimeStamp.seconds.isFinite else {
+                throw RecordingError.storage("Tempo de imagem inválido.")
+            }
+            visit(info.presentationTimeStamp.seconds)
+        }
+    }
+}
+
 struct TrialTrack: Codable, Sendable {
     let width: Int
     let height: Int
@@ -86,13 +106,14 @@ final class TrialSession: @unchecked Sendable {
         var maximum = 0.0
         var ordered = true
         while let sample = out.copyNextSampleBuffer() {
-            let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-            if let last {
-                maximum = max(maximum, time - last)
-                if time <= last { ordered = false }
+            try VideoSampleTimes.forEach(in: sample) { time in
+                if let last {
+                    maximum = max(maximum, time - last)
+                    if time <= last { ordered = false }
+                }
+                last = time
+                frames += 1
             }
-            last = time
-            frames += CMSampleBufferGetNumSamples(sample)
         }
         let seconds = videoTime.duration.seconds
         guard reader.status == .completed, seconds.isFinite, seconds > 0, frames > 0,

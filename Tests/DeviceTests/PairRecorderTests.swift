@@ -227,7 +227,7 @@ final class PairRecorderTests: XCTestCase {
 
     private func finish(_ recorder: PairRecorder, queue: DispatchQueue) async -> Segment {
         await withCheckedContinuation { continuation in
-            queue.async {
+            queue.sync {
                 recorder.finish(reason: nil, problem: nil) { continuation.resume(returning: $0) }
             }
         }
@@ -293,7 +293,7 @@ extension PairRecorderTests {
         let callbacks = expectation(description: "Both callers receive a result")
         callbacks.expectedFulfillmentCount = 2
         callbacks.assertForOverFulfill = true
-        queue.async {
+        queue.sync {
             for _ in 0..<2 {
                 recorder.finish(reason: "Teste", problem: nil) { receipt in
                     XCTAssertEqual(receipt.id, key)
@@ -408,7 +408,10 @@ extension PairRecorderTests {
             reader.add(output)
             XCTAssertTrue(reader.startReading())
             var pts = [Double]()
-            while let sample = output.copyNextSampleBuffer() { pts.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds) }
+            while let sample = output.copyNextSampleBuffer() {
+                try VideoSampleTimes.forEach(in: sample) { pts.append($0) }
+            }
+            XCTAssertEqual(reader.status, .completed)
             XCTAssertEqual(pts.count, side == .horizontal ? 24 : 12)
             XCTAssertEqual(pts.count, Set(pts).count)
             for (index, time) in pts.enumerated() {

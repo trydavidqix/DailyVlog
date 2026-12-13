@@ -171,8 +171,11 @@ actor SegmentStore {
         reader.add(output)
         guard reader.startReading() else { return false }
         defer { reader.cancelReading() }
-        guard let sample = output.copyNextSampleBuffer() else { return false }
-        return CMSampleBufferDataIsReady(sample) && CMSampleBufferGetNumSamples(sample) > 0
+        while let sample = output.copyNextSampleBuffer() {
+            if CMSampleBufferGetNumSamples(sample) == 0 { continue }
+            return CMSampleBufferDataIsReady(sample)
+        }
+        return false
     }
 
     /// One PhotoKit transaction adds both resources. Pending is durable before
