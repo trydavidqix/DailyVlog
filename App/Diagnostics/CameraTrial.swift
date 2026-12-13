@@ -130,8 +130,8 @@ final class TrialSession: @unchecked Sendable {
                 }
                 let rate = abs(h.fps / Double(profile.horizontal.fps) - 1) <= 0.02 &&
                     abs(v.fps / Double(profile.vertical.fps) - 1) <= 0.02
-                let dimensions = CGSize(width: h.width, height: h.height) == VideoSide.horizontal.size(for: profile) &&
-                    CGSize(width: v.width, height: v.height) == VideoSide.vertical.size(for: profile)
+                let dimensions = Size2(Double(h.width), Double(h.height)) == VideoSide.horizontal.size(for: profile) &&
+                    Size2(Double(v.width), Double(v.height)) == VideoSide.vertical.size(for: profile)
                 result.status = aligned && rate && dimensions && original.issues.isEmpty && original.lossCount == 0 &&
                     result.sensorIntervalsMissing == 0 ? "passed" : "review"
             }

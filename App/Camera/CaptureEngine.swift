@@ -680,7 +680,7 @@ private extension CaptureEngine {
             state.actualFPS = segment.effectiveFPS
             state.horizontalFPS = segment.effectiveHorizontalFPS
             state.verticalFPS = segment.effectiveVerticalFPS
-            state.lossDetail = "Sensor \(segment.cameraLosses) · GPU \(segment.droppedByGPU ?? 0) · Encoder \(segment.droppedByEncoder ?? 0)"
+            state.lossDetail = "Sensor \(segment.sensorLosses) · GPU \(segment.droppedByGPU ?? 0) · Encoder \(segment.droppedByEncoder ?? 0)"
             if state.phase == .recording {
                 overloaded = monitor.observe(seconds: time, accepted: segment.pairs,
                                              dropped: segment.lossCount, fps: state.profile.fps)
