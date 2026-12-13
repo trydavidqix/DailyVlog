@@ -238,6 +238,8 @@ final class PairRecorder {
         let start: CMTime
         let end: CMTime
         let sides: [VideoSide]
+        let lastPTS: CMTime
+        var requested = false
         var samples = [VideoSide: CMSampleBuffer]()
         var failed = false
         var waitingForWriter = false
@@ -246,6 +248,7 @@ final class PairRecorder {
             start = frame.primaryPTS
             end = frame.finish
             sides = frame.images.map { $0.0.side }
+            lastPTS = frame.images.map { $0.2 }.max() ?? frame.primaryPTS
         }
     }
 
@@ -271,6 +274,19 @@ final class PairRecorder {
                     else { group.failed = true }
                     self.deliverCompressed()
                 }
+            }
+        }
+
+        // Some encoders buffer a slow side beyond MaxFrameDelayCount.
+        // Leave three groups free for Metal. Ask only the lagging encoder
+        // to emit its oldest two groups, including the secondary sensor's PTS.
+        if encoded.count >= RealtimeEncoder.maxPending - 3,
+           let oldest = encoded.first, !oldest.requested, !oldest.waitingForWriter {
+            oldest.requested = true
+            let cutoff = encoded[1].lastPTS
+            for side in oldest.sides where oldest.samples[side] == nil {
+                let channel = side == .horizontal ? horizontal : vertical
+                channel.encoder?.flush(through: cutoff)
             }
         }
     }
@@ -401,7 +417,13 @@ final class PairRecorder {
     }
 
     private func rejectBeforeAppend() throws {
-        guard hasVideo else { throw RecordingError.capacity("Os dois codificadores não ficaram prontos.") }
+        guard hasVideo else {
+            if metrics.pendingLimit > 0 { throw RecordingError.capacity("A fila de compressão encheu antes do primeiro par.") }
+            if metrics.bufferLimitH + metrics.bufferLimitV > 0 {
+                throw RecordingError.capacity("Os buffers de imagem esgotaram antes do primeiro par.")
+            }
+            throw RecordingError.capacity("Os dois gravadores não ficaram prontos.")
+        }
         segment.droppedByEncoder = (segment.droppedByEncoder ?? 0) + 1
         segment.rejectedPairs += 1
     }

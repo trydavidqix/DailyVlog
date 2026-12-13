@@ -1,6 +1,6 @@
 # AppCam para iPhone
 
-**Versão 0.2.0, build 4.** Duas saídas independentes em 16:9 e 9:16. Usa uma objetiva, duas traseiras ou um par de câmaras frontal e traseira quando o iPhone admite essa combinação. A interface SwiftUI mostra os dois cortes lado a lado ou sobrepostos. Sem anúncios, compras internas, marcas de água ou telemetria.
+**Versão 0.2.0, build 5.** Duas saídas independentes em 16:9 e 9:16. Usa uma objetiva, duas traseiras ou um par de câmaras frontal e traseira quando o iPhone admite essa combinação. A interface SwiftUI mostra os dois cortes lado a lado ou sobrepostos. Sem anúncios, compras internas, marcas de água ou telemetria.
 
 A atualização usa o mesmo identificador `dev.appcam.ios` e mantém a biblioteca da 0.1.0. Instala por cima da aplicação com a mesma equipa pessoal. **Não desinstales a versão anterior** para atualizar. Consulta o [registo da primeira compilação](Docs/IOS-BUILD.md) e as [alterações da 0.2.0](Docs/V0.2.0.md).
 

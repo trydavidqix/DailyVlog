@@ -110,10 +110,11 @@ final class RealtimeEncoder {
         }
     }
 
-    /// Enqueued only after the last Metal command has delivered both surfaces.
-    func flush() {
+    /// Request a bounded watermark while encoding or all remaining frames
+    /// at the stop barrier. Never wait on the camera or audio queue.
+    func flush(through watermark: CMTime = .invalid) {
         worker.async { [self] in
-            _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: watermark)
         }
     }
 }
