@@ -2,7 +2,7 @@
 
 MVP nativo em SwiftUI, AVFoundation, Core Image e Metal. Uma câmara traseira alimenta dois vídeos MOV independentes, um horizontal 16:9 e um vertical 9:16. A gravação usa o microfone do iPhone nos dois ficheiros. Não há rede, publicidade, compras, telemetria nem marcas-d'água.
 
-**Estado** — Projeto preparado para Xcode. Os testes portáveis correram em Windows. A compilação iOS, a assinatura e os ensaios físicos continuam pendentes. [Verificações e plano de ensaio](Docs/VALIDATION.md).
+**AppCam 0.1.0** — [IPA Release para iPhone ARM64 compilado e verificado](Docs/IOS-BUILD.md). Os 34 testes passaram no simulador de iPhone 17 Pro com iOS 26.5. O IPA está sem assinatura. A instalação e os [ensaios físicos no iPhone 16 Pro](Docs/VALIDATION.md#protocolo-para-o-iphone-pessoal) continuam pendentes.
 
 ## Compilação manual com GitHub Actions
 

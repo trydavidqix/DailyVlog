@@ -1,6 +1,10 @@
 # Verificação do MVP
 
-## Resultados de 13 de dezembro de 2026
+## Compilação e testes de 13 de dezembro de 2026
+
+A [execução do GitHub Actions](IOS-BUILD.md) compilou e validou o IPA Release para iPhone. A suíte de Debug no simulador de iPhone 17 Pro, iOS 26.5, concluiu os 34 testes sem falhas nem casos ignorados. Os testes de câmara no iPhone 16 Pro continuam pendentes.
+
+## Verificações anteriores em Windows
 
 Execução local em Windows 11 x64 com Swift 6.1.3, modo de linguagem Swift 5. O compilador oficial foi extraído numa pasta temporária do projeto após validação da assinatura Apple. Não há dependências de terceiros para instalar na aplicação. O relatório estruturado da execução original permanece na cópia local do MVP.
 
@@ -12,8 +16,6 @@ Execução local em Windows 11 x64 com Swift 6.1.3, modo de linguagem Swift 5. O
 | Projeto | Formato OpenStep lido pelo Foundation, XML do esquema válido | 21 fontes da app, 5 de testes e 3 recursos nas fases esperadas |
 | `plutil -lint` | Aceite | Projeto, Info.plist e PrivacyInfo.xcprivacy |
 | Recursos | Conferidos | Ícone RGB 1024 × 1024, motivos de acesso, blocos MIT e revisões |
-| Compilação iOS e 7 testes audiovisuais | Pendentes | Requerem Xcode, SDK Apple e Metal |
-| iPhone 16 Pro | Pendente | Sem execução, assinatura, instalação ou medições físicas nesta sessão |
 
 No Windows, o Swift Package Manager não teve permissão para criar os atalhos simbólicos opcionais de Debug e Release. Os executáveis XCTest correram nas pastas de compilação específicas da plataforma e ambos os comandos terminaram com código zero. A biblioteca Swift Testing também anuncia zero casos próprios porque a suíte usa XCTest.
 
@@ -23,10 +25,10 @@ Os testes portáveis incluem seis casos de geometria, dez de captura, espaço e 
 
 Na pasta que contém o projeto, executar os testes portáveis com `swift test` e `swift test -c release`. Abrir `AppCam.xcodeproj`, selecionar **AppCam** e usar **Product → Test**. O esquema de testes isola a interface para evitar uma captura real durante o ensaio sintético.
 
-Para compilação sem assinatura e ensaio num simulador disponível localmente, usar o identificador devolvido pelo segundo comando.
+Para reproduzir o IPA Release sem assinatura, executar o primeiro comando. Para ensaiar num simulador disponível localmente, usar o identificador devolvido pelo segundo comando.
 
 ```sh
-xcodebuild -project AppCam.xcodeproj -scheme AppCam -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+bash Scripts/build-ipa.sh
 xcrun simctl list devices available
 xcodebuild -project AppCam.xcodeproj -scheme AppCam -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" test
 ```
