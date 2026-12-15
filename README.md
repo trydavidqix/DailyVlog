@@ -91,7 +91,7 @@ See the [version 0.2.0 test and performance notes](Docs/V0.2.0.md) and [validati
 Requirements: a Mac with a compatible Xcode installation, an Apple development account for signing, and an iPhone running iOS 17 or later for physical-camera testing.
 
 ```bash
-git clone https://github.com/trydavidqix/AppCam.git DailyVlog
+git clone https://github.com/trydavidqix/DailyVlog.git DailyVlog
 cd DailyVlog
 open *.xcodeproj
 ```
