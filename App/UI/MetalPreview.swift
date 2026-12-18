@@ -22,6 +22,7 @@ struct MetalPreview: UIViewRepresentable {
     let renderer: ImageRenderer
     let side: VideoSide
     var refreshRate = 30
+    var zebra = false
     var zoom: () -> Double = { 1 }
     var tap: (Point2, Point2) -> Void = { _, _ in }
     var pinch: (Double, Point2) -> Void = { _,_ in }
@@ -32,6 +33,7 @@ struct MetalPreview: UIViewRepresentable {
         view.preferredFramesPerSecond = refreshRate
         view.isPaused = false; view.enableSetNeedsDisplay = false
         view.isOpaque = true; view.backgroundColor = .black
+        view.isMultipleTouchEnabled = true
         view.delegate = context.coordinator
         let tap = UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.tapped(_:)))
         let pinch = UIPinchGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pinched(_:)))
@@ -63,11 +65,31 @@ struct MetalPreview: UIViewRepresentable {
                 let transformed = source.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
                     .transformed(by:CGAffineTransform(translationX:rect.minX-e.minX*scale,
                                                        y:rect.minY-e.minY*scale))
-                image = transformed.composited(over:image)
+                let preview = parent.zebra ? Self.warning(transformed) : transformed
+                image = preview.composited(over:image)
             }
             parent.renderer.context.render(image,to:drawable.texture,commandBuffer:command,bounds:bounds,colorSpace:parent.renderer.colorSpace)
             command.present(drawable); command.commit()
         }
+        /// Compose only on the small drawable after preview scaling. The
+        /// recorder and JPEG encoder never see this CI graph.
+        private static func warning(_ image: CIImage) -> CIImage {
+            let weights = CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0)
+            let grey = image.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": weights, "inputGVector": weights, "inputBVector": weights
+            ])
+            let mask = grey.applyingFilter("CIColorThreshold", parameters: ["inputThreshold": 0.88])
+            guard let lines = CIFilter(name: "CIStripesGenerator", parameters: [
+                "inputWidth": 7, "inputSharpness": 1,
+                "inputColor0": CIColor(red: 1, green: 0.78, blue: 0.08),
+                "inputColor1": CIColor(red: 0.08, green: 0.07, blue: 0.03)
+            ])?.outputImage else { return image }
+            return lines.transformed(by: CGAffineTransform(rotationAngle: .pi / 4))
+                .cropped(to: image.extent).applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask
+                ]).cropped(to: image.extent)
+        }
+
         private func point(_ recognizer: UIGestureRecognizer) -> Point2? {
             guard let view = recognizer.view, let frame = parent.feed.snapshot() else { return nil }
             let size = frame[parent.side].extent.size
@@ -81,7 +103,9 @@ struct MetalPreview: UIViewRepresentable {
         }
         @objc func pinched(_ recognizer: UIPinchGestureRecognizer) {
             if recognizer.state == .began { startZoom = parent.zoom() }
-            if let point = point(recognizer) { parent.pinch(startZoom*Double(recognizer.scale),point) }
+            guard recognizer.state == .began || recognizer.state == .changed || recognizer.state == .ended,
+                  let point = point(recognizer) else { return }
+            parent.pinch(startZoom * Double(recognizer.scale), point)
         }
     }
 }

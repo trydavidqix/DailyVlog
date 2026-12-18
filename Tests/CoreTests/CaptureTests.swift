@@ -21,6 +21,46 @@ final class CaptureTests: XCTestCase {
         XCTAssertFalse(pro.fits(under: .uhd60))
     }
 
+    func testRealClockOffsetsDoNotRejectSamplesOrReverseDivisorPhase() throws {
+        for (rate, actual) in [(50, 49.98310856), (60, 59.9768), (60, 59.998), (60, 60.012)] {
+            var source = SensorCadence()
+            let slow = FrameCadence(sourceRate: rate, targetRate: rate / 2)
+            var last = 0.0
+            var selected = 1 // The first sample is tick zero.
+            for index in 1..<(rate * 1800) {
+                // Add a small exposure jitter around the half-tick crossings.
+                let jitter = index.isMultiple(of: 2) ? 0.00002 : -0.00002
+                let time = (Double(index) / actual + jitter) * 60000
+                let timestamp = time.rounded() / 60000
+                let gaps = source.advance(elapsed: timestamp - last, fps: rate)
+                guard gaps == 0, source.tick == Int64(index) else {
+                    return XCTFail("Clock drift changed frame \(index) at \(actual) FPS")
+                }
+                if slow.accepts(source.tick) { selected += 1 }
+                last = timestamp
+            }
+            XCTAssertEqual(selected, rate * 900)
+        }
+    }
+
+    func testMissingIntervalsAndDuplicateTimesRemainVisible() {
+        var clock = SensorCadence()
+        let slow = FrameCadence(sourceRate: 60, targetRate: 30)
+        XCTAssertEqual(clock.advance(elapsed: 0.01668, fps: 60), 0)
+        XCTAssertFalse(slow.accepts(clock.tick))
+        for value in [Double.nan, .infinity, .greatestFiniteMagnitude, -0.02, 0, 0.004] {
+            XCTAssertNil(clock.advance(elapsed: value, fps: 60))
+            XCTAssertEqual(clock.tick, 1)
+        }
+        XCTAssertEqual(clock.advance(elapsed: 0.03335, fps: 60), 1)
+        XCTAssertEqual(clock.tick, 3)
+        XCTAssertFalse(slow.accepts(clock.tick))
+        XCTAssertEqual(clock.advance(elapsed: 0.05003, fps: 60), 2)
+        XCTAssertEqual(clock.tick, 6)
+        XCTAssertTrue(slow.accepts(clock.tick))
+        XCTAssertNil(clock.advance(elapsed: 0.1, fps: 0))
+    }
+
     func testIndependentOutputsAndExactRateDivisors() throws {
         for profile in CaptureProfile.choices(log: false) {
             XCTAssertTrue(profile.isExact)

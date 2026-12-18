@@ -17,6 +17,24 @@ final class TakeTests: XCTestCase {
         XCTAssertEqual(segment.lossCount, 7)
     }
 
+    func testLegacyRecordingPathsSurviveDecodeAndResave() throws {
+        let take = UUID()
+        let oldData = Data(#"{"number":3,"take":"\#(take.uuidString)"}"#.utf8)
+        let old = try JSONDecoder().decode(SegmentKey.self, from: oldData)
+        let new = SegmentKey(take: take, number: 3)
+        XCTAssertNotEqual(old, new)
+        XCTAssertEqual(old.name, "AppCam_\(take)_3")
+        XCTAssertEqual(old.next.videoName(.vertical), "AppCam_\(take)_4_V.mov")
+        XCTAssertEqual(new.videoName(.horizontal), "DailyVlog_\(take)_3_H.mov")
+        for key in [new, old] {
+            XCTAssertEqual(SegmentKey(name: key.name), key)
+            let data = try JSONEncoder().encode(key)
+            XCTAssertEqual(try JSONDecoder().decode(SegmentKey.self, from: data), key)
+        }
+        XCTAssertNil(SegmentKey(name: "DailyVlog_\(take)_03"))
+        XCTAssertNil(SegmentKey(name: "DailyVlog_\(take)_3/.."))
+    }
+
     func testPartNamesNeverCollide() throws {
         let start = SegmentKey()
         let next = start.next

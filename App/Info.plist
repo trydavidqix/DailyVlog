@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>Daily Vlog</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -23,7 +23,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSMotionUsageDescription</key>
-	<string>O nível de horizonte usa a inclinação do iPhone apenas no visor.</string>
+	<string>O Daily Vlog usa a inclinação do iPhone para indicar o nível e, quando escolhido, corrigir o horizonte.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>O Daily Vlog usa uma ou duas câmaras para fotografar e gravar em formato horizontal e vertical.</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -10,7 +10,7 @@ if [[ -e "$output/AppCam-unsigned.ipa" ]]; then
     exit 1
 fi
 
-xcodebuild -quiet -project AppCam.xcodeproj -scheme AppCam -configuration Release \
+xcodebuild -quiet -jobs 2 -project AppCam.xcodeproj -scheme AppCam -configuration Release \
     -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$work/DerivedData" \
     ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= COMPILER_INDEX_STORE_ENABLE=NO build

@@ -15,6 +15,13 @@ final class PairRecorder {
     private let profile: CaptureProfile
     private let firstAudioPTS: CMTime
     private var audio: AudioPipeline
+    private let voice: VoiceProcessor?
+    private var timeOffset = CMTime.zero
+    private var audioFloor: CMTime?
+    private var resumeAudio: [CMSampleBuffer] = []
+    private enum PauseState { case playing, pausing, paused, resuming }
+    private var pauseState: PauseState = .playing
+    var isResuming: Bool { pauseState == .resuming }
     private var window = PairWindow<CMTime>()
     private var origin: CMTime? { startPTS ?? window.origin }
     private var end: CMTime? { window.end }
@@ -28,7 +35,7 @@ final class PairRecorder {
     init(key: SegmentKey, directory: URL, profile: CaptureProfile,
          firstAudio: CMSampleBuffer, renderer: ImageRenderer, queue: DispatchQueue,
          live: Bool = false, cameraMode: String? = nil, useCompression: Bool? = nil,
-         onFailure: ((Error) -> Void)? = nil) throws {
+         enhanceVoice: Bool = false, onFailure: ((Error) -> Void)? = nil) throws {
         self.onFailure = onFailure
         self.renderer = renderer
         self.queue = queue
@@ -37,6 +44,7 @@ final class PairRecorder {
         segment = Segment(id: key, created: Date(), profile: profile)
         segment.cameraMode = cameraMode
         let format = try MicrophoneFormat(firstAudio)
+        voice = try enhanceVoice ? VoiceProcessor(format) : nil
         var audio = AudioPipeline(format: format)
         try audio.enqueue(firstAudio)
         self.audio = audio
@@ -66,7 +74,7 @@ final class PairRecorder {
     var hasAudio: Bool { audio.writtenUntil != nil }
 
     func cameraDrop(discontinuity: Bool) {
-        guard !draining, hasVideo else { return }
+        guard !draining, hasVideo, pauseState == .playing else { return }
         segment.cameraLosses += 1
         segment.discontinuity = segment.discontinuity || discontinuity
     }
@@ -74,17 +82,107 @@ final class PairRecorder {
     func receiveAudio(_ packet: CMSampleBuffer) throws {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !closing, !audioFailed, !liveFailed else { return }
-        if draining && inFlight == 0 && encoded.isEmpty {
+        if pauseState == .paused { return }
+        if pauseState == .resuming {
+            guard !draining else { return }
+            if let first = resumeAudio.first {
+                let elapsed = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(packet),
+                                             CMSampleBufferGetPresentationTimeStamp(first))
+                guard resumeAudio.count < 96, elapsed.isNumeric, elapsed.seconds < 0.75 else {
+                    throw RecordingError.interruption("A câmara demorou a retomar. A gravação anterior foi preservada.")
+                }
+            }
+            resumeAudio.append(packet)
+            return
+        }
+        if (draining || pauseState == .pausing) && inFlight == 0 && encoded.isEmpty {
             guard let end, !audio.hasReached(end) else { return }
         }
         do {
-            try audio.enqueue(packet)
+            try audio.enqueue(AudioPipeline.shifted(packet, by: timeOffset))
             if !draining { _ = try writeAudio(final: false) }
         } catch {
             audioFailed = true
             segment.note(error.localizedDescription)
             throw error
         }
+    }
+
+    /// No new video may enter the pause barrier. Audio may still be in transit
+    /// for the final submitted image. The writers remain open throughout.
+    func pause(ready: @escaping () -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard pauseState == .playing, hasVideo, !draining, !closing, !liveFailed else { return }
+        pauseState = .pausing
+        settlePause(until: .now() + .seconds(2), didFlush: false, ready: ready)
+    }
+
+    private func settlePause(until deadline: DispatchTime, didFlush: Bool, ready: @escaping () -> Void) {
+        guard pauseState == .pausing, !draining, !closing, !liveFailed else { return }
+        var flushed = didFlush
+        if inFlight == 0, !flushed {
+            horizontal.encoder?.flush()
+            vertical.encoder?.flush()
+            flushed = true
+        }
+        do {
+            if inFlight == 0, encoded.isEmpty, let end, audio.hasReached(end), try writeAudio(final: true) {
+                guard let last = audio.writtenUntil,
+                      abs(CMTimeSubtract(end, last).seconds) <= 1 / Double(profile.minimumFPS) else {
+                    throw RecordingError.interruption("O áudio não alcançou o ponto de pausa.")
+                }
+                pauseState = .paused
+                ready()
+                return
+            }
+            guard DispatchTime.now() < deadline else {
+                throw RecordingError.interruption("Não foi possível sincronizar a pausa. A fechar o par.")
+            }
+            let submittedFlush = flushed
+            queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                self?.settlePause(until: deadline, didFlush: submittedFlush, ready: ready)
+            }
+        } catch { abortLive(error) }
+    }
+
+    func resume() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard pauseState == .paused, !draining, !closing, !liveFailed else { return }
+        resumeAudio.removeAll(keepingCapacity: true)
+        pauseState = .resuming
+    }
+
+    private func resumedPair(_ input: SensorPair) throws -> SensorPair? {
+        guard pauseState == .playing || pauseState == .resuming else { return nil }
+        if pauseState == .resuming {
+            guard let end, let packet = resumeAudio.first else { return nil }
+            let first = CMSampleBufferGetPresentationTimeStamp(packet)
+            let raw = input.first.pts
+            let other = input[.vertical].pts
+            guard first.isNumeric, raw.isNumeric, other.isNumeric, raw.epoch == first.epoch,
+                  raw.epoch == firstAudioPTS.epoch, other.epoch == raw.epoch else {
+                throw RecordingError.interruption("Os relógios mudaram durante a pausa.")
+            }
+            guard min(raw, other) >= first else { return nil }
+            let offset = CMTimeSubtract(raw, end)
+            guard offset.isNumeric, offset >= timeOffset else {
+                throw RecordingError.interruption("O tempo da câmara recuou durante a pausa.")
+            }
+            timeOffset = offset
+            audioFloor = end
+            audio.beginNewInterval()
+            for item in resumeAudio { try audio.enqueue(AudioPipeline.shifted(item, by: offset)) }
+            resumeAudio.removeAll(keepingCapacity: true)
+            segment.pauses = (segment.pauses ?? 0) + 1
+            pauseState = .playing
+        }
+        guard timeOffset != .zero else { return input }
+        func map(_ sensor: SensorFrame) -> SensorFrame {
+            SensorFrame(pixel: sensor.pixel, pts: CMTimeSubtract(sensor.pts, timeOffset),
+                        rotation: sensor.rotation, plan: sensor.plan)
+        }
+        return SensorPair(first: map(input.first), second: input.second.map(map), adjustments: input.adjustments,
+                          noiseStrength: input.noiseStrength)
     }
 
     private struct ScheduledFrame {
@@ -99,18 +197,19 @@ final class PairRecorder {
     private var inFlight: Int { submitted - completed }
     private var completedFrames: [Int: (ScheduledFrame, Bool)] = [:]
     private var startPTS: CMTime?
-    private var cadenceStart: CMTime?
-    private var previousTick: Int64?
+    private var sensorCadence = SensorCadence()
+    private var previousPrimaryPTS: CMTime?
     private var previousSecondaryPTS: CMTime?
     private var liveFailed = false
     private let onFailure: ((Error) -> Void)?
 
     /// Admission runs on the sample queue. GPU work completes asynchronously, so
     /// a slow encoder cannot leave hundreds of microphone or image buffers queued.
-    func receiveSensors(_ pair: SensorPair) throws {
+    func receiveSensors(_ input: SensorPair) throws {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !draining, !closing, !liveFailed else { return }
         guard let planes = renderer.planes else { throw RecordingError.capacity("Metal indisponível.") }
+        guard let pair = try resumedPair(input) else { return }
         let pts = pair.first.pts
         let otherPTS = pair[.vertical].pts
         guard pts.isNumeric, otherPTS.isNumeric, pts.epoch == firstAudioPTS.epoch,
@@ -123,38 +222,40 @@ final class PairRecorder {
             segment.rejectedPairs += 1
             return
         }
-        let tick = CMTimeConvertScale(CMTimeSubtract(pts, cadenceStart ?? pts),
-                                      timescale: CMTimeScale(profile.fps), method: .roundHalfAwayFromZero).value
-        if let previousTick {
-            guard tick > previousTick else { segment.rejectedPairs += 1; return }
-            if tick > previousTick + 1 {
+        if let previousPrimaryPTS {
+            let elapsed = CMTimeSubtract(pts, previousPrimaryPTS).seconds
+            guard let missing = sensorCadence.advance(elapsed: elapsed, fps: profile.fps) else {
+                segment.rejectedPairs += 1
+                return
+            }
+            if missing > 0 {
                 segment.discontinuity = true
-                segment.sourceGaps = (segment.sourceGaps ?? 0) + Int(tick - previousTick - 1)
+                segment.sourceGaps = (segment.sourceGaps ?? 0) + missing
             }
         }
+        let tick = sensorCadence.tick
         if startPTS == nil {
             try horizontal.start(at: earliest)
             try vertical.start(at: earliest)
             startPTS = earliest
             metrics.rotation = pair.first.rotation.rawValue
-            cadenceStart = pts
             segment.actualSource = [pair.first, pair.second].compactMap { $0 }.map {
                 "\(Int($0.size.width)) × \(Int($0.size.height))"
             }.joined(separator: " + ")
-            for side in VideoSide.allCases {
-                let frame = pair[side]
-                let geometry = try Framing(sensor: frame.size, rotation: frame.rotation, profile: profile)
-                if geometry[side].upscales { segment.scaledSide = side }
-            }
         }
-        previousTick = tick
+        previousPrimaryPTS = pts
         previousSecondaryPTS = otherPTS
         if direct && encoded.count + inFlight >= RealtimeEncoder.maxPending {
             metrics.pendingLimit += 1
             return try rejectBeforeAppend()
         }
         guard inFlight < 3 else {
-            segment.droppedByGPU = (segment.droppedByGPU ?? 0) + 1
+            if waitingForRawWriter != nil {
+                if hasVideo { return try rejectBeforeAppend() }
+                segment.droppedByEncoder = (segment.droppedByEncoder ?? 0) + 1
+            } else {
+                segment.droppedByGPU = (segment.droppedByGPU ?? 0) + 1
+            }
             segment.rejectedPairs += 1
             return
         }
@@ -165,22 +266,28 @@ final class PairRecorder {
             let side = channel.side
             let gate = FrameCadence(sourceRate: profile.fps, targetRate: profile[side].fps)
             guard gate.accepts(tick) else { continue }
-            let source = pair[side]
+            var source = pair[side]
             let target = side.size(for: profile)
+            let plan = try pair.adjustments[side].plan(source: source.rotation.orientedSize(source.size), output: target)
+            source.plan = plan
+            source.denoise = pair.noiseStrength
+            if plan.upscales {
+                if segment.scaledSide == nil { segment.scaledSide = side }
+                if segment.enlargedOutputs?.contains(side) != true {
+                    segment.enlargedOutputs = (segment.enlargedOutputs ?? []) + [side]
+                }
+            }
             // Direct hand-off for an unmodified native landscape plane. Otherwise
             // use the writer's pool and a single pass per Y / CbCr plane.
-            let native = source.rotation == .up && source.size == target
+            let native = source.rotation == .up && plan.isIdentity && source.denoise == 0
                 && channel.accepts(source.pixel, profile: profile)
             if native {
                 if profile.log && !PlaneRenderer.hasLog(source.pixel) {
                     throw RecordingError.camera("O sinal Apple Log não foi confirmado pela câmara.")
                 }
-                if !direct {
-                    guard try channel.readyForVideo() else { return try rejectBeforeAppend() }
-                }
                 images.append((channel, source.pixel, source.pts))
             } else {
-                guard let surface = try channel.reserve() else {
+                guard let surface = try channel.reserveForLive() else {
                     if side == .horizontal { metrics.bufferLimitH += 1 }
                     else { metrics.bufferLimitV += 1 }
                     return try rejectBeforeAppend()
@@ -206,17 +313,48 @@ final class PairRecorder {
     private func complete(_ frame: ScheduledFrame, success: Bool) {
         guard !closing, !finished else { return }
         completedFrames[frame.sequence] = (frame, success)
-        while let (pending, ok) = completedFrames.removeValue(forKey: completed) {
-            completed += 1
-            guard !liveFailed else { continue }
+        deliverRendered()
+    }
+
+    private var waitingForRawWriter: DispatchTime?
+    private var rawRetryScheduled = false
+
+    /// A short writer stall must not discard an already rendered frame. Reuse
+    /// the three-slot Metal window, keep original PTS and never block samples.
+    private func deliverRendered() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !closing, !finished else { return }
+        while let (pending, ok) = completedFrames[completed] {
+            if liveFailed {
+                completedFrames[completed] = nil
+                completed += 1
+                continue
+            }
             do {
                 guard ok else { throw RecordingError.capacity("Metal falhou ao concluir um fotograma.") }
+                if !direct, try !pending.images.allSatisfy({ try $0.0.readyForVideo() }) {
+                    if let started = waitingForRawWriter {
+                        guard DispatchTime.now() < started + .seconds(1) else {
+                            throw RecordingError.capacity("A gravação ficou sem resposta durante um segundo.")
+                        }
+                    } else {
+                        waitingForRawWriter = .now()
+                        metrics.writerWaits += 1
+                    }
+                    if !rawRetryScheduled {
+                        rawRetryScheduled = true
+                        queue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
+                            self?.rawRetryScheduled = false
+                            self?.deliverRendered()
+                        }
+                    }
+                    return
+                }
+                waitingForRawWriter = nil
+                completedFrames[completed] = nil
+                completed += 1
                 if direct {
                     try compress(pending)
-                    continue
-                }
-                guard try pending.images.allSatisfy({ try $0.0.readyForVideo() }) else {
-                    try rejectBeforeAppend()
                     continue
                 }
                 var count = 0
@@ -230,7 +368,10 @@ final class PairRecorder {
                     throw error
                 }
                 try confirmVideo(start: pending.primaryPTS, finish: pending.finish)
-            } catch { abortLive(error) }
+            } catch {
+                waitingForRawWriter = nil
+                abortLive(error)
+            }
         }
     }
 
@@ -432,8 +573,13 @@ final class PairRecorder {
 
     private func writeAudio(final: Bool) throws -> Bool {
         guard let origin, let end else { return false }
-        let drained = try audio.drain(from: origin, through: end, final: final,
-                                      ready: channels.readyForAudio, write: channels.distribute)
+        let targets = channels
+        let filter = voice
+        let drained = try audio.drain(from: audioFloor ?? origin, through: end, final: final,
+                                      ready: targets.readyForAudio) { sample in
+            let packet = try filter?.apply(sample) ?? sample
+            try targets.distribute(packet)
+        }
         segment.soundPackets = min(horizontal.audioCount, vertical.audioCount)
         return drained
     }
@@ -493,6 +639,7 @@ final class PairRecorder {
                 } else { segment.note("Sem som confirmado.") }
             } catch { segment.note(error.localizedDescription) }
         }
+        segment.audioGaps = audio.discontinuities
         if audio.discontinuities > 0 { segment.note("Foram detetadas interrupções no som.") }
         if !hasVideo { segment.note("Não foi possível gravar o primeiro par de imagens.") }
         if horizontal.audioCount != vertical.audioCount { segment.note("Os dois destinos receberam áudio diferente.") }

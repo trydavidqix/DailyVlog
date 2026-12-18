@@ -1,6 +1,6 @@
 # Implementação da gravação dupla
 
-> Registo histórico da versão 0.1.0. Para os controlos, formatos e validações atuais consulta [AppCam 0.2.0](V0.2.0.md).
+> Registo histórico da versão 0.1.0. Consulta o [Daily Vlog 0.3.0](V0.3.0.md) e os [resultados da compilação 8](VALIDATION-0.3.md).
 
 
 ## Âmbito

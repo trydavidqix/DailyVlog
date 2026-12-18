@@ -19,6 +19,16 @@ struct PreviewFrame {
         return geometry(.vertical).vertical.upscales ? .vertical : nil
     }
 
+    func forPhoto(reduceNoise: Bool) -> PreviewFrame {
+        guard reduceNoise else { return self }
+        func clean(_ image: CIImage) -> CIImage {
+            image.clampedToExtent().applyingFilter("CINoiseReduction",
+                parameters: ["inputNoiseLevel": 0.025, "inputSharpness": 0.38]).cropped(to: image.extent)
+        }
+        return PreviewFrame(horizontal: clean(horizontal), vertical: clean(vertical),
+                            framing: framing, secondaryFraming: secondaryFraming)
+    }
+
     subscript(side: VideoSide) -> CIImage { side == .horizontal ? horizontal : vertical }
 }
 
@@ -44,13 +54,21 @@ final class ImageRenderer: @unchecked Sendable {
     }
     func transform(_ image: CIImage, plan: CropPlan) -> CIImage {
         let c = cos(plan.angle), s = sin(plan.angle), z = plan.scale
-        let transform = CGAffineTransform(a: z*c, b: z*s, c: -z*s, d: z*c,
+        var transform = CGAffineTransform(a: z*c, b: z*s, c: -z*s, d: z*c,
             tx: plan.output.width/2-z*(c*plan.center.x-s*plan.center.y),
             ty: plan.output.height/2-z*(s*plan.center.x+c*plan.center.y))
+        if plan.mirrored {
+            // Same flip as CropPlan.sourceToOutput: x becomes width - x.
+            transform = transform.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: plan.output.width, ty: 0))
+        }
         // Extend edge texels only for the resampling filter footprint. Geometry
         // still constrains the entire output to the real sensor image.
-        return image.clampedToExtent().transformed(by: transform).cropped(to: CGRect(x: 0, y: 0,
-            width: plan.output.width, height: plan.output.height))
+        let bounds = CGRect(x: 0, y: 0, width: plan.output.width, height: plan.output.height)
+        if plan.zoom < 1 {
+            return image.transformed(by: transform).composited(over: CIImage(color: .black).cropped(to: bounds))
+                .cropped(to: bounds)
+        }
+        return image.clampedToExtent().transformed(by: transform).cropped(to: bounds)
     }
     func renderVideo(_ image: CIImage, into buffer: CVPixelBuffer) {
         CVBufferSetAttachment(buffer,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,.shouldPropagate)
@@ -61,7 +79,8 @@ final class ImageRenderer: @unchecked Sendable {
 
     /// Keep a lazy CI graph rooted in one sample. Both the viewfinders and
     /// the encoder inputs use these two images, including the same rotation.
-    func compose(_ image: CIImage, rotation: SensorRotation, profile: CaptureProfile) throws -> PreviewFrame {
+    func compose(_ image: CIImage, rotation: SensorRotation, profile: CaptureProfile,
+                 adjustments: FrameAdjustments = FrameAdjustments()) throws -> PreviewFrame {
         let orientation: CGImagePropertyOrientation
         switch rotation {
         case .up: orientation = .up
@@ -74,7 +93,7 @@ final class ImageRenderer: @unchecked Sendable {
             translationX: -source.extent.minX, y: -source.extent.minY
         ))
         let framing = try Framing(sensor: Size2(image.extent.width, image.extent.height),
-                                  rotation: rotation, profile: profile)
+                                  rotation: rotation, profile: profile, adjustments: adjustments)
         return PreviewFrame(horizontal: transform(normalized, plan: framing.horizontal),
                             vertical: transform(normalized, plan: framing.vertical),
                             framing: framing)
@@ -85,20 +104,24 @@ struct SensorFrame {
     let pixel: CVPixelBuffer
     let pts: CMTime
     let rotation: SensorRotation
+    var plan: CropPlan?
+    var denoise: Float = 0
     var size: Size2 { Size2(Double(CVPixelBufferGetWidth(pixel)), Double(CVPixelBufferGetHeight(pixel))) }
 }
 
 struct SensorPair {
     let first: SensorFrame
     let second: SensorFrame?
+    var adjustments = FrameAdjustments()
+    var noiseStrength: Float = 0
     subscript(side: VideoSide) -> SensorFrame { side == .vertical ? (second ?? first) : first }
 }
 
 extension ImageRenderer {
     func preview(_ pair: SensorPair, profile: CaptureProfile) throws -> PreviewFrame {
-        let a = try compose(CIImage(cvPixelBuffer: pair.first.pixel), rotation: pair.first.rotation, profile: profile)
+        let a = try compose(CIImage(cvPixelBuffer: pair.first.pixel), rotation: pair.first.rotation, profile: profile, adjustments: pair.adjustments)
         guard let other = pair.second else { return a }
-        let b = try compose(CIImage(cvPixelBuffer: other.pixel), rotation: other.rotation, profile: profile)
+        let b = try compose(CIImage(cvPixelBuffer: other.pixel), rotation: other.rotation, profile: profile, adjustments: pair.adjustments)
         return PreviewFrame(horizontal: a.horizontal, vertical: b.vertical, framing: a.framing,
                             secondaryFraming: b.framing)
     }
@@ -118,17 +141,18 @@ final class PlaneRenderer {
     kernel void cropPlane(texture2d<float, access::sample> src [[texture(0)]],
                           texture2d<float, access::write> dst [[texture(1)]],
                           constant uint4 &flags [[buffer(0)]],
+                          constant float4 &rowX [[buffer(1)]],
+                          constant float4 &rowY [[buffer(2)]],
                           uint2 p [[thread_position_in_grid]]) {
         const float2 outSize = float2(dst.get_width(), dst.get_height());
         if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
-        // For 4:2:2 chroma convert the source extent to square-pixel geometry
-        // before mapping to the 4:2:0 output. Normalized sampling averages rows.
-        const float2 input = float2(src.get_width(), float(src.get_height()) * (flags.w == 2 ? 0.5f : 1.0f));
-        const float2 oriented = (flags.x & 1) != 0 ? input.yx : input;
-        const float2 display = flags.w == 4 ? outSize * float2(1.0f, 0.5f) : outSize;
-        const float2 ratios = oriented / display;
-        const float2 uv = ((float2(p) + 0.5f) / outSize - 0.5f) * display
-                        * min(ratios.x, ratios.y) / oriented + 0.5f;
+        const float2 d = (float2(p) + 0.5f) / outSize - 0.5f;
+        const float2 uv = float2(dot(rowX.xy, d) + rowX.z, dot(rowY.xy, d) + rowY.z);
+        if (rowX.w > 0 && (any(uv < 0.0f) || any(uv > 1.0f))) {
+            const float black = flags.z == 0 ? 16.0f : 128.0f;
+            dst.write(float4(black * (flags.w != 0 ? 256.0f / 65535.0f : 1.0f / 255.0f)), p);
+            return;
+        }
         float2 t = uv;
         if (flags.x == 1) t = float2(uv.y, 1.0f - uv.x);
         else if (flags.x == 2) t = 1.0f - uv;
@@ -142,6 +166,16 @@ final class PlaneRenderer {
             v = (src.sample(linearSampler, t - halfRow) + src.sample(linearSampler, t + halfRow)) * 0.5f;
         } else {
             v = src.sample(linearSampler, t);
+        }
+        // Conservative edge-aware spatial smoothing in dark SDR scenes.
+        // A uniform zero skips all four extra reads on the high-rate path.
+        if (rowY.w > 0.0f) {
+            const float2 texel = 1.0f / float2(src.get_width(), src.get_height());
+            const float2 dx = float2(texel.x, 0), dy = float2(0, texel.y);
+            const float4 neighbors = (src.sample(linearSampler, t - dx) + src.sample(linearSampler, t + dx)
+                                    + src.sample(linearSampler, t - dy) + src.sample(linearSampler, t + dy)) * 0.25f;
+            const float difference = length(neighbors.xy - v.xy);
+            v = mix(v, neighbors, rowY.w * (1.0f - smoothstep(0.022f, 0.10f, difference)));
         }
         if (flags.y != 0) {
             v = flags.z == 0 ? (v * 219.0f + 16.0f) / 255.0f
@@ -230,6 +264,15 @@ final class PlaneRenderer {
                     throw RecordingError.camera("A câmara mudou o formato de cor.")
                 }
                 try Self.tag(output, like: input, log: log)
+                let size = Size2(Double(CVPixelBufferGetWidth(output)), Double(CVPixelBufferGetHeight(output)))
+                let plan = try frame.plan ?? ViewCrop().plan(source: frame.rotation.orientedSize(frame.size), output: size)
+                guard plan.output == size, plan.source == frame.rotation.orientedSize(frame.size) else {
+                    throw RecordingError.camera("O enquadramento não corresponde ao formato da câmara.")
+                }
+                var (rowX, rowY) = plan.textureRows
+                if !log { rowY.w = max(0, min(0.5, frame.denoise)) }
+                encoder.setBytes(&rowX, length: MemoryLayout.size(ofValue: rowX), index: 1)
+                encoder.setBytes(&rowY, length: MemoryLayout.size(ofValue: rowY), index: 2)
                 for plane in 0...1 {
                     let format: MTLPixelFormat = log ? (plane == 0 ? .r16Unorm : .rg16Unorm) :
                         (plane == 0 ? .r8Unorm : .rg8Unorm)

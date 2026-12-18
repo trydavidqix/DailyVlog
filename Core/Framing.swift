@@ -28,28 +28,100 @@ enum SensorRotation: Int, CaseIterable, Sendable {
     }
 }
 
+/// Recrop is per output. 1 fills the frame and <1 intentionally reveals
+/// unused sensor detail with black mattes. Optical selection stays upstream.
+struct ViewCrop: Equatable, Sendable {
+    var zoom = 1.0
+    var center = Point2(0.5, 0.5)  // normalized, lower left
+    var roll = 0.0
+    /// Front camera only. Flips the finished output like a mirror.
+    var mirror = false
+
+    static func minimum(source: Size2, output: Size2) -> Double {
+        guard source.isValid, output.isValid else { return 1 }
+        let x = output.width / source.width, y = output.height / source.height
+        return min(x, y) / max(x, y)
+    }
+
+    func plan(source: Size2, output: Size2) throws -> CropPlan {
+        guard source.isValid, output.isValid, zoom.isFinite, roll.isFinite,
+              center.x.isFinite, center.y.isFinite else { throw GeometryError.invalidInput }
+        let factor = CropGeometry.clamp(zoom, Self.minimum(source: source, output: output), 4)
+        let focus = Point2(center.x * source.width, center.y * source.height)
+        if factor >= 1 {
+            var plan = try CropGeometry.plan(source: source, output: output, angle: roll, zoom: factor,
+                                             fullTurn: false, requestedCenter: focus)
+            plan.mirrored = mirror
+            return plan
+        }
+        let scale = max(output.width / source.width, output.height / source.height) * factor
+        let half = output.center * (1 / scale)
+        func constraint(_ p: Double, _ r: Double, _ size: Double) -> Double {
+            2 * r >= size ? size / 2 : CropGeometry.clamp(p, r, size - r)
+        }
+        let position = Point2(constraint(focus.x, half.x, source.width),
+                              constraint(focus.y, half.y, source.height))
+        return CropPlan(source: source, output: output, angle: 0, zoom: factor, scale: scale,
+                        center: position, wasClamped: (position - focus).length > 0.25, halfFootprint: half,
+                        mirrored: mirror)
+    }
+}
+
+struct FrameAdjustments: Equatable, Sendable {
+    var horizontal = ViewCrop()
+    var vertical = ViewCrop()
+    subscript(side: VideoSide) -> ViewCrop {
+        get { side == .horizontal ? horizontal : vertical }
+        set { if side == .horizontal { horizontal = newValue } else { vertical = newValue } }
+    }
+}
+
+extension CropPlan {
+    var isIdentity: Bool {
+        source == output && angle == 0 && scale == 1 && center == source.center && !mirrored
+    }
+
+    /// Rows of the Metal output-to-source transform in top-left normalized
+    /// coordinates. The same transform is used for luma, 4:2:0 and 4:2:2.
+    var textureRows: (SIMD4<Float>, SIMD4<Float>) {
+        let c = cos(angle), s = sin(angle)
+        let x = scale * source.width, y = scale * source.height
+        // A mirror negates the output x offset before sampling the source.
+        let flip = mirrored ? -1.0 : 1.0
+        return (SIMD4(Float(flip * c * output.width / x), Float(-s * output.height / x),
+                      Float(center.x / source.width), zoom < 1 ? 1 : 0),
+                SIMD4(Float(flip * s * output.width / y), Float(c * output.height / y),
+                      Float(1 - center.y / source.height), 0))
+    }
+
+    func normalizedSource(_ p: Point2) -> Point2? {
+        guard (0...1).contains(p.x), (0...1).contains(p.y) else { return nil }
+        let q = outputToSource(Point2(p.x * output.width, (1 - p.y) * output.height))
+        let result = Point2(q.x / source.width, q.y / source.height)
+        guard (-0.000001...1.000001).contains(result.x), (-0.000001...1.000001).contains(result.y) else { return nil }
+        return result
+    }
+}
+
 struct Framing: Sendable {
     let rotation: SensorRotation
     let horizontal: CropPlan
     let vertical: CropPlan
 
-    init(sensor: Size2, rotation: SensorRotation, profile: CaptureProfile) throws {
+    init(sensor: Size2, rotation: SensorRotation, profile: CaptureProfile,
+         adjustments: FrameAdjustments = FrameAdjustments()) throws {
         self.rotation = rotation
         let size = rotation.orientedSize(sensor)
-        horizontal = try CropGeometry.plan(source: size, output: VideoSide.horizontal.size(for: profile),
-                                           angle: 0, fullTurn: false)
-        vertical = try CropGeometry.plan(source: size, output: VideoSide.vertical.size(for: profile),
-                                         angle: 0, fullTurn: false)
+        horizontal = try adjustments.horizontal.plan(source: size, output: VideoSide.horizontal.size(for: profile))
+        vertical = try adjustments.vertical.plan(source: size, output: VideoSide.vertical.size(for: profile))
     }
 
     subscript(side: VideoSide) -> CropPlan { side == .horizontal ? horizontal : vertical }
 
     /// Inverse of the exact crop used by the writer, converting UIKit ↔ Core Image.
     func devicePoint(for tap: Point2, side: VideoSide) -> Point2? {
-        guard (0...1).contains(tap.x), (0...1).contains(tap.y) else { return nil }
-        let plan = self[side]
-        let source = plan.outputToSource(Point2(tap.x * plan.output.width, (1 - tap.y) * plan.output.height))
-        let p = rotation.devicePoint(Point2(source.x / plan.source.width, 1 - source.y / plan.source.height))
+        guard let point = self[side].normalizedSource(tap) else { return nil }
+        let p = rotation.devicePoint(Point2(point.x, 1 - point.y))
         return Point2(CropGeometry.clamp(p.x, 0, 1), CropGeometry.clamp(p.y, 0, 1))
     }
 

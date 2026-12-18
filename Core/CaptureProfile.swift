@@ -173,6 +173,23 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     }
 }
 
+/// The source clock is not locked to the nominal FPS. Quantize only the
+/// interval between consecutive samples, never the age of the entire take.
+/// The original PTS still goes to each writer, including after a real gap.
+struct SensorCadence: Sendable {
+    private(set) var tick: Int64 = 0
+
+    /// Call after the first frame. Returns the number of missing intervals,
+    /// or nil for a stale/duplicate sample. A rejection must not change phase.
+    mutating func advance(elapsed: Double, fps: Int) -> Int? {
+        guard fps > 0, elapsed.isFinite, elapsed > 0,
+              let steps = Int64(exactly: (elapsed * Double(fps)).rounded(.toNearestOrAwayFromZero)),
+              steps > 0, steps <= Int64.max - tick else { return nil }
+        tick += steps
+        return Int(steps - 1)
+    }
+}
+
 /// The first accepted frame defines tick zero. Skipping deliberately unscheduled
 /// ticks is distinct from losing a scheduled frame under encoder back-pressure.
 struct FrameCadence: Sendable {

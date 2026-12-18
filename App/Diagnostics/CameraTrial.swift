@@ -35,6 +35,13 @@ struct TrialTrack: Codable, Sendable {
     let maxFrameGapMs: Double
     let timestampsIncrease: Bool
     var codec: UInt32?
+    var bytes: Int64?
+    var logTag: Bool?
+    var startMs: Double?
+    var audioSampleRate: Int?
+    var audioChannels: Int?
+    var longIntervals: Int?
+    var firstLongIntervalAt: Double?
 }
 
 struct TrialResult: Codable, Sendable {
@@ -54,6 +61,34 @@ struct TrialResult: Codable, Sendable {
     var thermal = 0
     var pressure = 0
     var filesRemoved = true
+    var route: String?
+    var secondsRequested: Int?
+    var batteryStart: Int?
+    var batteryEnd: Int?
+    var charging: Bool?
+    var peakThermal: Int?
+    var peakPressure: Int?
+    var stabilization: [String]?
+    var availableStabilization: [String]?
+    var hardwareCost: Float?
+    var pressureCost: Float?
+    var spaceAtStart: Int64?
+    var pauseCount: Int?
+    var otherAudioAtStart: Bool?
+    var otherAudioDuring: Bool?
+    var otherAudioAtEnd: Bool?
+    var input: String?
+    var outputBluetooth: String?
+    var wind: Bool?
+    var cropTest: Bool?
+    var zoomAcknowledged: [String]?
+    var timeGapsInAudio: Int?
+    var subjectObserved: Bool?
+    var movement: Int?
+    var lightRange: [String]?
+    var maxRoll: Double?
+    var trackingPolls: Int?
+    var visionPolls: Int?
 
     // A minor timing irregularity or a thermal stop is not a hardware limit.
     var sustainedOverload: Bool {
@@ -67,6 +102,13 @@ struct TrialResult: Codable, Sendable {
 
 struct TrialReport: Codable {
     var state = "ready"
+    var requested: String?
+    var sequence: Int?
+    var note: String?
+    var elapsedSeconds: Int?
+    var drops: Int?
+    var thermal: Int?
+    var pressure: Int?
     var results: [TrialResult] = []
     var platform = "physical"
     var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -75,11 +117,14 @@ struct TrialReport: Codable {
     var availableProfiles = [String]()
     var logAvailable = false
     var native2x = false
+    var otherAudioBeforeCapture: Bool?
+    var trackerRequested: Bool?
 
     static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Check.json") }
+    static var suiteURL: URL { URL.cachesDirectory.appendingPathComponent("DailyVlog-Suite.json") }
     static var proURL: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Pro-Check.json") }
 
-    /// The report applies only to the same build and primary rear camera.
+    /// Reuse only results for the same encoder paths and primary rear camera.
     /// A new check starts with an empty report so it can remeasure all profiles.
     static func restrictedModes() -> Set<String> {
         let limits = EncoderSurvey.load()?.overloaded ?? []
@@ -89,7 +134,7 @@ struct TrialReport: Codable {
                   let report = try? JSONDecoder().decode(Self.self, from: data),
                   report.state == "done", let build = report.build,
                   let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-                  build == current || (current == "7" && build == "6" && location == url) else { continue }
+                  EncoderSurvey.accepts(build: build, current: current, pro: location == proURL) else { continue }
             all.formUnion(report.results.filter(\.sustainedOverload).map(\.profile))
         }
         return all
@@ -97,12 +142,22 @@ struct TrialReport: Codable {
 }
 
 final class TrialSession: @unchecked Sendable {
+    private let durationLock = NSLock()
+    private var duration = 10
+    var seconds: Int {
+        get { durationLock.lock(); defer { durationLock.unlock() }; return duration }
+        set { durationLock.lock(); duration = newValue; durationLock.unlock() }
+    }
+    var allowsAnalysis: Bool { true }
     private let folder = FileManager.default.temporaryDirectory
         .appendingPathComponent("AppCam-Check", isDirectory: true)
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
     let completed: @MainActor (TrialResult) -> Void
 
-    init(completed: @escaping @MainActor (TrialResult) -> Void) { self.completed = completed }
+    init(seconds: Int = 10, completed: @escaping @MainActor (TrialResult) -> Void) {
+        self.duration = seconds
+        self.completed = completed
+    }
 
     static func removeInterruptedChecks() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("AppCam-Check", isDirectory: true)
@@ -118,7 +173,7 @@ final class TrialSession: @unchecked Sendable {
         return folder
     }
 
-    private func track(_ url: URL) async throws -> TrialTrack {
+    private func track(_ url: URL, fps: Int) async throws -> TrialTrack {
         let asset = AVURLAsset(url: url)
         let video = try await asset.loadTracks(withMediaType: .video)
         let audio = try await asset.loadTracks(withMediaType: .audio)
@@ -130,8 +185,19 @@ final class TrialSession: @unchecked Sendable {
         let descriptions = try await v.load(.formatDescriptions)
         guard let format = descriptions.first else { throw RecordingError.storage("Vídeo sem formato.") }
         let codec = CMFormatDescriptionGetMediaSubType(format)
+        var logTag: Bool?
+        if #available(iOS 17.2, *) {
+            logTag = descriptions.contains { desc in
+                guard let label = CMFormatDescriptionGetExtension(desc,
+                    extensionKey: kCMFormatDescriptionExtension_LogTransferFunction) else { return false }
+                return CFEqual(label, kCVImageBufferLogTransferFunction_AppleLog)
+            }
+        }
+        let fileBytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map { Int64($0) }
         let audioDescriptions = try await audio[0].load(.formatDescriptions)
-        guard audioDescriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC }) else {
+        guard let aac = audioDescriptions.first(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC }),
+              let stream = CMAudioFormatDescriptionGetStreamBasicDescription(aac)?.pointee,
+              stream.mSampleRate.isFinite, stream.mSampleRate > 0, stream.mChannelsPerFrame > 0 else {
             throw RecordingError.audio("Pista AAC em falta.")
         }
         let reader = try AVAssetReader(asset: asset)
@@ -143,15 +209,25 @@ final class TrialSession: @unchecked Sendable {
         var frames = 0
         var last: Double?
         var maximum = 0.0
+        var longIntervals = 0
+        var firstLongIntervalAt: Double?
         var ordered = true
-        while let sample = out.copyNextSampleBuffer() {
-            try VideoSampleTimes.forEach(in: sample) { time in
-                if let last {
-                    maximum = max(maximum, time - last)
-                    if time <= last { ordered = false }
+        var reading = true
+        while reading {
+            try autoreleasepool {
+                guard let sample = out.copyNextSampleBuffer() else { reading = false; return }
+                try VideoSampleTimes.forEach(in: sample) { time in
+                    if let last {
+                        maximum = max(maximum, time - last)
+                        if time - last >= 1.5 / Double(fps) {
+                            longIntervals += 1
+                            if firstLongIntervalAt == nil { firstLongIntervalAt = last - videoTime.start.seconds }
+                        }
+                        if time <= last { ordered = false }
+                    }
+                    last = time
+                    frames += 1
                 }
-                last = time
-                frames += 1
             }
         }
         let seconds = videoTime.duration.seconds
@@ -163,15 +239,29 @@ final class TrialSession: @unchecked Sendable {
             fps: Double(frames) / seconds, seconds: seconds,
             startDeltaMs: 1000 * CMTimeSubtract(audioTime.start, videoTime.start).seconds,
             endDeltaMs: 1000 * CMTimeSubtract(audioTime.end, videoTime.end).seconds,
-            maxFrameGapMs: 1000 * maximum, timestampsIncrease: ordered, codec: codec)
+            maxFrameGapMs: 1000 * maximum, timestampsIncrease: ordered, codec: codec,
+            bytes: fileBytes, logTag: logTag, startMs: videoTime.start.seconds * 1000,
+            audioSampleRate: Int(stream.mSampleRate), audioChannels: Int(stream.mChannelsPerFrame),
+            longIntervals: longIntervals, firstLongIntervalAt: firstLongIntervalAt)
     }
 
     func inspect(_ original: Segment?, profile: CaptureProfile, conditions: Conditions, issue: Bool) async -> TrialResult {
         var result = TrialResult(profile: profile.label, status: "incomplete")
+        result.secondsRequested = seconds
         result.thermal = conditions.system.rawValue
+        result.stabilization = conditions.stabilization
+        result.hardwareCost = conditions.hardwareCost
+        result.pressureCost = conditions.pressureCost
+        result.otherAudioAtEnd = conditions.otherAudio
+        result.wind = conditions.windActive
+        result.input = conditions.audioInput?.rawValue
+        result.outputBluetooth = conditions.bluetoothHQ ? "HQ" :
+            (conditions.bluetoothStereo ? "A2DP" : (conditions.headsetOutput ? "HFP" : nil))
         result.pressure = conditions.camera.rawValue
         if let original {
             result.encoding = original.encoding
+            result.pauseCount = original.pauses ?? 0
+            result.timeGapsInAudio = original.audioGaps
             result.sensorDrops = original.cameraLosses
             result.sensorIntervalsMissing = original.sourceGaps ?? 0
             result.writerDrops = original.droppedByEncoder ?? 0
@@ -180,14 +270,17 @@ final class TrialSession: @unchecked Sendable {
             result.issueCount = original.issues.count
             result.enlarged = original.scaledSide?.rawValue
             result.sourceSize = original.actualSource
-            result.primary = try? await track(folder.appendingPathComponent(original.id.videoName(.horizontal)))
-            result.secondary = try? await track(folder.appendingPathComponent(original.id.videoName(.vertical)))
+            result.primary = try? await track(folder.appendingPathComponent(original.id.videoName(.horizontal)),
+                                              fps: profile.horizontal.fps)
+            result.secondary = try? await track(folder.appendingPathComponent(original.id.videoName(.vertical)),
+                                                fps: profile.vertical.fps)
             if let h = result.primary, let v = result.secondary, original.written.count == 2, !issue {
-                let tolerance = 1000 / Double(profile.minimumFPS) + 2
-                let aligned = [h, v].allSatisfy {
-                    $0.timestampsIncrease && $0.seconds >= 8 && $0.maxFrameGapMs <= tolerance * 1.5 &&
-                        abs($0.startDeltaMs) <= tolerance &&
-                        abs($0.endDeltaMs) <= tolerance
+                let minimum = seconds == 10 ? 8.0 : Double(seconds) - 0.1
+                let aligned = [(h, profile.horizontal), (v, profile.vertical)].allSatisfy { track, mode in
+                    let tolerance = 1000 / Double(mode.fps) + 2
+                    return track.timestampsIncrease && track.longIntervals == 0 && track.seconds >= minimum &&
+                        track.maxFrameGapMs <= tolerance * 1.5 && abs(track.startDeltaMs) <= tolerance &&
+                        abs(track.endDeltaMs) <= tolerance && (track.bytes ?? 0) > 0
                 }
                 let rate = abs(h.fps / Double(profile.horizontal.fps) - 1) <= 0.02 &&
                     abs(v.fps / Double(profile.vertical.fps) - 1) <= 0.02
@@ -195,7 +288,17 @@ final class TrialSession: @unchecked Sendable {
                     Size2(Double(v.width), Double(v.height)) == VideoSide.vertical.size(for: profile)
                 let codecs = profile != .mixedPro ||
                     (h.codec == kCMVideoCodecType_HEVC && v.codec == kCMVideoCodecType_AppleProRes422LT)
-                result.status = aligned && rate && dimensions && codecs && original.issues.isEmpty && original.lossCount == 0 &&
+                let logVerified = !profile.log || (h.logTag == true && v.logTag == true &&
+                    h.codec == kCMVideoCodecType_HEVC && v.codec == kCMVideoCodecType_HEVC)
+                let pairTolerance = 1000 / Double(profile.minimumFPS) + 2
+                let hStart = h.startMs ?? 0, vStart = v.startMs ?? 0
+                let hEnd = hStart + 1000 * h.seconds, vEnd = vStart + 1000 * v.seconds
+                let pairAligned = abs(hStart - vStart) <= pairTolerance && abs(hEnd - vEnd) <= pairTolerance &&
+                    h.audioSampleRate == v.audioSampleRate && h.audioChannels == v.audioChannels &&
+                    abs((hStart + h.startDeltaMs) - (vStart + v.startDeltaMs)) <= pairTolerance &&
+                    abs((hEnd + h.endDeltaMs) - (vEnd + v.endDeltaMs)) <= pairTolerance
+                result.status = aligned && pairAligned && rate && dimensions && codecs && logVerified &&
+                    original.issues.isEmpty && original.lossCount == 0 &&
                     result.sensorIntervalsMissing == 0 ? "passed" : "review"
             }
         }
@@ -205,19 +308,55 @@ final class TrialSession: @unchecked Sendable {
     }
 }
 
+struct TrialStep {
+    var profile: CaptureProfile
+    var route: CameraRoute = .rear
+    var seconds = 10
+    var exerciseCrop = false
+    var pause = false
+
+    static func steps(for mode: String) -> [TrialStep] {
+        let fifty = CaptureProfile(.uhd, 50, .hd, 50)
+        let regular = [CaptureProfile.mixed30, fifty, .mixedPro]
+        let one = regular.map { TrialStep(profile: $0, seconds: 60) }
+        let long = [300, 900, 1800].map { TrialStep(profile: .mixedPro, seconds: $0) }
+        switch mode {
+        case "checks":
+            return [
+                TrialStep(profile: .hd30, exerciseCrop: true, pause: true),
+                TrialStep(profile: .hd60),
+                TrialStep(profile: .hd30, route: CameraRoute(primary: .front), exerciseCrop: true),
+                TrialStep(profile: .hd30, route: CameraRoute(primary: .main, secondary: .front), exerciseCrop: true),
+                TrialStep(profile: .hd30, route: CameraRoute(primary: .main, secondary: .ultra), exerciseCrop: true),
+                TrialStep(profile: CaptureProfile(.uhd, 30, .hd, 30, log: true)),
+                TrialStep(profile: .uhd30)
+            ]
+        case "one": return one
+        case "long": return long
+        case "five": return [long[0]]
+        case "fifteen": return [long[1]]
+        case "thirty": return [long[2]]
+        case "endurance": return one + long
+        case "full": return steps(for: "checks") + one + long
+        case "pro": return [TrialStep(profile: .mixedPro)]
+        case "fast": return [TrialStep(profile: CaptureProfile(.uhd, 60, .hd, 60)), TrialStep(profile: .uhd60)]
+        case "standard": return [TrialStep(profile: .mixed30), TrialStep(profile: fifty)] + steps(for: "fast")
+        default: return []
+        }
+    }
+}
+
 @MainActor
 private final class TrialCoordinator: ObservableObject {
     @Published private(set) var report = TrialReport()
     @Published private(set) var camera = CameraState()
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
-    let profiles: [CaptureProfile] = {
-        if ProcessInfo.processInfo.arguments.contains("-AppCamProVideo") { return [.mixedPro] }
-        let fast = [CaptureProfile(.uhd, 60, .hd, 60), CaptureProfile.uhd60]
-        if ProcessInfo.processInfo.arguments.contains("-AppCamFastOnly") { return fast }
-        return [.mixed30, CaptureProfile(.uhd, 50, .hd, 50)] + fast
-    }()
+    let mode: String
+    let steps: [TrialStep]
+    let suite: Bool
     private var engine: CaptureEngine?
+    private var session: TrialSession?
     private var index = 0
     private var waitingForProfile = false
     private var attempted = false
@@ -225,25 +364,81 @@ private final class TrialCoordinator: ObservableObject {
     private var stopping = false
     private var timeout: Task<Void, Never>?
     private var readySince: ContinuousClock.Instant?
+    private var batteryWasEnabled = false
+    private var batteryAtStart: Int?
+    private var freeAtStart: Int64?
+    private var startedWithMusic = false
+    private var musicDuring = false
+    private var subjectObserved = false
+    @Published var tryTracking = false
+    private var assistanceApplied = false
+    private var lights = Set<String>()
+    private var maxRoll = 0.0
+    private var trackingSamples = 0
+    private var observationSamples = 0
+    private var peakHeat = 0
+    private var peakPressure = 0
+    private var paused = false
+    private var resumed = false
+    private var cropped = false
+    private var restored = false
+    private var wideTargets = [VideoSide: Double]()
+    private var restoreWide = false
+    private var zoomConfirmed = Set<String>()
+    private var progressMark = 0
+
+    init() {
+        let args = ProcessInfo.processInfo.arguments
+        suite = args.contains("-DailyVlogSuite")
+        if suite, let pos = args.firstIndex(of: "-DailyVlogSuite"), args.indices.contains(pos + 1) {
+            mode = args[pos + 1]
+        } else if suite { mode = "checks" }
+        else if args.contains("-AppCamProVideo") { mode = "pro" }
+        else if args.contains("-AppCamFastOnly") { mode = "fast" }
+        else { mode = "standard" }
+        steps = TrialStep.steps(for: mode)
+        report.requested = mode
+    }
 
     var running: Bool { engine != nil }
-    var finished: Bool { report.state == "done" || report.state == "cancelled" || report.state == "error" }
+    var finished: Bool { ["done", "cancelled", "error"].contains(report.state) }
+    var current: TrialStep? { steps.indices.contains(index) ? steps[index] : nil }
+    var detail: String {
+        let duration = steps.reduce(0) { $0 + $1.seconds }
+        let longest = steps.map(\.seconds).max() ?? 0
+        let peakBytes = steps.compactMap { StorageBudget(profile: $0.profile).trialBytes(seconds: $0.seconds) }.max() ?? 0
+        let space = ByteCountFormatter.string(fromByteCount: peakBytes, countStyle: .decimal)
+        let cameras = steps.contains { $0.route.primary == .front || $0.route.secondary == .front }
+            ? "câmaras traseiras e frontal" : "câmara traseira"
+        return "\(steps.count) pares temporários, \(cameras) e microfone. Duração total prevista \(Double(duration).clockText). Maior tomada \(Double(longest).clockText). Espaço livre recomendado \(space). A app apaga cada par após a leitura, sem o guardar em Fotos. Só ficam métricas."
+    }
+
+    private var battery: Int? {
+        let level = UIDevice.current.batteryLevel
+        return level >= 0 ? Int((level * 100).rounded()) : nil
+    }
 
     func present() {
-        if !running && !finished { write() }
+        if !running && !finished && suite { write() }
     }
 
     func start() {
         guard !running, !finished else { return }
-        guard let renderer, AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+        guard !steps.isEmpty, let renderer, AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            report.note = "Confere as permissões e o perfil solicitado."
             finish("error")
             return
         }
         UIApplication.shared.isIdleTimerDisabled = true
+        batteryWasEnabled = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
         report.state = "preparing"
+        report.otherAudioBeforeCapture = AVAudioSession.sharedInstance().isOtherAudioPlaying
+        report.trackerRequested = tryTracking
         write()
         let trial = TrialSession { [weak self] result in self?.advance(result) }
+        session = trial
         engine = CaptureEngine(renderer: renderer, feed: feed, trial: trial) { [weak self] value in
             self?.receive(value)
         }
@@ -251,11 +446,17 @@ private final class TrialCoordinator: ObservableObject {
         engine?.activate()
     }
 
-    private func deadline() {
+    func follow(_ point: Point2, side: VideoSide) {
+        guard camera.followEnabled, camera.phase.takesInput else { return }
+        engine?.follow(at: point, side: side)
+    }
+
+    private func deadline(_ seconds: Int = 40) {
         timeout?.cancel()
         timeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(32))
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
+            self?.report.note = "Tempo máximo do teste atingido."
             self?.cancel()
         }
     }
@@ -263,21 +464,68 @@ private final class TrialCoordinator: ObservableObject {
     private func write() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let url = profiles == [.mixedPro] ? TrialReport.proURL : TrialReport.url
-        try? encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
+        let url = suite ? TrialReport.suiteURL : (mode == "pro" ? TrialReport.proURL : TrialReport.url)
+        do {
+            try encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
+        } catch {
+            report.note = "Não foi possível guardar as métricas locais. Confere o espaço livre."
+        }
     }
 
     private func receive(_ state: CameraState) {
-        guard running, !finished else { return }
+        guard running, !finished, let step = current else { return }
         camera = state
-        if state.phase == .failed && !recording { finish("error"); return }
-        guard !stopping, !recording, index < profiles.count else { return }
+        if state.phase == .failed && !recording { report.note = "Câmara indisponível."; finish("error"); return }
+        guard !stopping else { return }
+        if recording {
+            guard state.phase != .checking && state.phase != .closing else {
+                let progress = state.phase == .checking ? "checking" : "closing"
+                if report.state != progress {
+                    report.state = progress
+                    report.elapsedSeconds = max(report.elapsedSeconds ?? 0, Int(state.elapsed))
+                    report.drops = state.losses
+                    write()
+                    deadline(max(60, step.seconds / 2))
+                }
+                return
+            }
+            peakHeat = max(peakHeat, state.conditions.system.rawValue)
+            peakPressure = max(peakPressure, state.conditions.camera.rawValue)
+            if !state.histogram.isEmpty { lights.insert(state.scene.rawValue) }
+            if let angle = state.levelAngle { maxRoll = max(maxRoll, abs(angle)) }
+            if state.followEnabled && state.subjects.values.contains(where: { !$0.isEmpty }) {
+                subjectObserved = true
+                observationSamples += 1
+            }
+            if state.tracking.values.contains(.selected) { trackingSamples += 1 }
+            if state.phase == .recording {
+                musicDuring = musicDuring || state.conditions.otherAudio
+                exercise(step, state: state)
+                let mark = Int(state.elapsed) / 15
+                if mark > progressMark {
+                    progressMark = mark
+                    report.elapsedSeconds = Int(state.elapsed)
+                    report.drops = state.losses
+                    report.thermal = peakHeat
+                    report.pressure = peakPressure
+                    write()
+                }
+            } else if state.phase == .paused && paused && !resumed {
+                resumed = true
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, self.running, !self.stopping, self.camera.phase == .paused else { return }
+                    self.engine?.togglePause()
+                }
+            }
+            return
+        }
         if state.phase == .configuring {
             waitingForProfile = false
             readySince = nil
         }
         guard state.phase == .ready, state.videoReady, state.audioReady, !waitingForProfile else { return }
-        let profile = profiles[index]
+        let profile = step.profile
         if index == 0 {
             report.supportedRoutes = state.capabilities.routes.map(\.id)
             report.availableProfiles = state.capabilities.profiles.filter {
@@ -287,40 +535,181 @@ private final class TrialCoordinator: ObservableObject {
             report.logSensorFormats = state.capabilities.logSensorFormats
             report.native2x = state.capabilities.native2x
         }
-        guard state.conditions.load < .serious && state.canStart else { finish("cancelled"); return }
-        guard state.capabilities.profiles.contains(profile) else {
+        guard state.conditions.load < .serious else {
+            report.note = "Pressão ou temperatura elevada."
+            finish("cancelled")
+            return
+        }
+        guard state.capabilities.routes.contains(step.route) else {
             advance(TrialResult(profile: profile.label, status: "unsupported"))
             return
         }
-        if profile != state.profile {
+        let choices = state.capabilities.profiles + state.capabilities.alternateColorProfiles
+        if state.route == step.route && !choices.contains(profile) {
+            advance(TrialResult(profile: profile.label, status: "unsupported"))
+            return
+        }
+        if state.route != step.route || profile != state.profile {
             if attempted {
                 advance(TrialResult(profile: profile.label, status: "unavailable"))
                 return
             }
             attempted = true
             waitingForProfile = true
-            engine?.select(profile: profile)
+            engine?.select(profile: profile, route: step.route)
             return
         }
-        // Allow orientation and exposure to settle in preview before opening files.
+        if !assistanceApplied {
+            assistanceApplied = true
+            let detect = step.exerciseCrop && tryTracking
+            engine?.assist(follow: detect, horizon: step.exerciseCrop, level: step.exerciseCrop)
+            self.readySince = .now
+            return
+        }
         guard let readySince else { self.readySince = .now; return }
-        guard readySince.duration(to: .now) >= .milliseconds(650) else { return }
+        guard readySince.duration(to: .now) >= .milliseconds(700) else { return }
+        let free = Conditions.freeSpace()
+        guard state.canStart, let budget = StorageBudget(profile: profile).trialBytes(seconds: step.seconds),
+              let free, free > budget else {
+            report.note = "Espaço insuficiente para gravar com margem."
+            finish("cancelled")
+            return
+        }
+        let batteryState = UIDevice.current.batteryState
+        if let battery, batteryState == .unplugged && battery < (step.seconds >= 900 ? 35 : 15) {
+            report.note = "Bateria abaixo do limite de segurança."
+            finish("cancelled")
+            return
+        }
+        session?.seconds = step.seconds
+        freeAtStart = free
+        batteryAtStart = battery
+        startedWithMusic = state.conditions.otherAudio
+        musicDuring = false
+        subjectObserved = false
+        observationSamples = 0
+        trackingSamples = 0
+        maxRoll = 0
+        lights.removeAll()
+        peakHeat = state.conditions.system.rawValue
+        peakPressure = state.conditions.camera.rawValue
+        paused = false
+        resumed = false
+        cropped = false
+        restored = false
+        wideTargets = [:]
+        restoreWide = false
+        zoomConfirmed = []
+        progressMark = 0
         recording = true
+        report.sequence = index + 1
+        report.elapsedSeconds = 0
+        report.drops = 0
         report.state = "capture-\(index + 1)"
         write()
-        deadline()
+        deadline(step.seconds + 25)
         engine?.record()
     }
 
+    private func exercise(_ step: TrialStep, state: CameraState) {
+        if step.exerciseCrop {
+            if !cropped, state.elapsed >= 1 {
+                cropped = true
+                engine?.reframe(.horizontal, zoom: 1.15)
+                engine?.reframe(.vertical, zoom: 1.35)
+            }
+            if cropped && !restored {
+                if abs(state.framing.vertical.zoom - 1.35) < 0.001 { zoomConfirmed.insert("V") }
+                if abs(state.framing.horizontal.zoom - 1.15) < 0.001 { zoomConfirmed.insert("H") }
+            }
+            if !restored && state.elapsed >= 5 {
+                restored = true
+                engine?.reframe(.vertical, zoom: 1)
+                engine?.reframe(.horizontal, zoom: 1)
+            }
+            if restored && state.framing.vertical.zoom == 1 && state.framing.horizontal.zoom == 1 {
+                zoomConfirmed.insert(restoreWide ? "fill" : "reset")
+            }
+            // Only the side that crops away real sensor detail can widen below 1.
+            // Check the actual minimum for this camera, orientation and output.
+            if restored && !restoreWide && state.elapsed >= 6.5 {
+                for side in VideoSide.allCases {
+                    guard let minimum = state.minimumCrop[side], minimum < 0.988 else { continue }
+                    if wideTargets[side] == nil {
+                        wideTargets[side] = minimum
+                        engine?.reframe(side, zoom: minimum)
+                    } else if abs(state.framing[side].zoom - minimum) < 0.001 {
+                        zoomConfirmed.insert("wide-" + side.rawValue)
+                    }
+                }
+                if state.elapsed >= 8.5 {
+                    restoreWide = true
+                    for side in wideTargets.keys { engine?.reframe(side, zoom: 1) }
+                }
+            }
+        }
+        if step.pause, !paused, state.elapsed >= 3 {
+            paused = true
+            engine?.togglePause()
+        }
+    }
+
     private func advance(_ result: TrialResult) {
-        guard running else { return }
+        guard running, let step = current else { return }
+        var measured = result
+        measured.route = step.route.id
+        measured.secondsRequested = step.seconds
+        if recording {
+            measured.batteryStart = batteryAtStart
+            measured.batteryEnd = battery
+            measured.charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
+            measured.spaceAtStart = freeAtStart
+            measured.peakThermal = peakHeat
+            measured.peakPressure = peakPressure
+            measured.availableStabilization = camera.capabilities.stabilizationModes
+            measured.otherAudioAtStart = startedWithMusic
+            measured.otherAudioDuring = musicDuring
+            measured.lightRange = lights.sorted()
+            measured.movement = camera.movement?.rawValue
+            if camera.levelAngle != nil { measured.maxRoll = maxRoll }
+            if step.exerciseCrop && tryTracking {
+                measured.subjectObserved = subjectObserved
+                measured.visionPolls = observationSamples
+                measured.trackingPolls = trackingSamples
+            }
+            if step.exerciseCrop {
+                measured.cropTest = true
+                measured.zoomAcknowledged = zoomConfirmed.sorted()
+            }
+            if measured.status == "passed" {
+                let targets: Set<String> = ["H", "V", "reset", "fill"]
+                let wideOK = !wideTargets.isEmpty && wideTargets.keys.allSatisfy {
+                    zoomConfirmed.contains("wide-" + $0.rawValue)
+                }
+                if (step.pause && measured.pauseCount != 1) ||
+                    (step.exerciseCrop && (!targets.isSubset(of: zoomConfirmed) || !wideOK)) {
+                    measured.status = "review"
+                }
+            }
+        }
         recording = false
         readySince = nil
         attempted = false
-        report.results.append(result)
+        assistanceApplied = false
+        if let track = measured.primary {
+            report.drops = max(measured.sensorDrops, measured.sensorIntervalsMissing) +
+                measured.writerDrops + measured.gpuDrops + measured.otherDrops
+            report.elapsedSeconds = Int(track.seconds)
+        }
+        report.results.append(measured)
         index += 1
         if stopping || !result.filesRemoved { finish("cancelled"); return }
-        if index == profiles.count { finish("done"); return }
+        if index == steps.count { finish("done"); return }
+        if step.seconds >= 60 && step.profile == .mixedPro && measured.status != "passed" {
+            report.note = "Perfil de 60 FPS sem margem para prolongar."
+            finish("cancelled")
+            return
+        }
         report.state = "preparing"
         write()
         deadline()
@@ -337,8 +726,10 @@ private final class TrialCoordinator: ObservableObject {
 
     private func finish(_ state: String) {
         timeout?.cancel()
+        if running { UIDevice.current.isBatteryMonitoringEnabled = batteryWasEnabled }
         engine?.suspend()
         engine = nil
+        session = nil
         UIApplication.shared.isIdleTimerDisabled = false
         report.state = state
         write()
@@ -346,62 +737,85 @@ private final class TrialCoordinator: ObservableObject {
 }
 
 /// A launch argument opens this confirmation screen. It cannot itself start
-/// recording. A single tap on the unlocked phone starts the four bounded tests.
+/// recording. The owner sees the cameras and total duration before starting.
 struct TrialScreen: View {
     @StateObject private var model = TrialCoordinator()
     @Environment(\.scenePhase) private var phase
     @State private var leave = false
+    @Environment(\.verticalSizeClass) private var verticalSize
+    private var compact: Bool { verticalSize == .compact }
 
     var body: some View {
         if leave {
             CameraScreen().tint(Palette.mint)
         } else {
-            VStack(spacing: 16) {
-                CameraMark()
-                Text("AppCam · Teste 4K").font(.title2.bold())
-                Text("Compilação \(model.report.build ?? "–")").font(.caption).foregroundStyle(Palette.secondary)
+            VStack(spacing: compact ? 6 : 14) {
+                if !compact { CameraMark() }
+                HStack(spacing: 8) {
+                    Text("Daily Vlog · Teste local").font(compact ? .headline : .title2.bold())
+                    Text("#\(model.report.build ?? "–")").font(.caption).foregroundStyle(Palette.secondary)
+                }
                 if model.running {
-                    Text(model.camera.profile.label).monospacedDigit()
+                    Text("\(model.report.results.count + 1)/\(model.steps.count) · \(model.camera.profile.label)").monospacedDigit()
                     if let renderer = model.renderer {
                         HStack(spacing: 8) {
                             ForEach(VideoSide.allCases) { side in
-                                MetalPreview(feed: model.feed, renderer: renderer, side: side, refreshRate: model.camera.previewRate)
+                                MetalPreview(feed: model.feed, renderer: renderer, side: side,
+                                             refreshRate: model.camera.previewRate,
+                                             tap: { point, _ in model.follow(point, side: side) })
                                     .aspectRatio(side == .horizontal ? 16.0 / 9 : 9.0 / 16, contentMode: .fit)
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
                             }
                         }
                     }
+                    if model.camera.followEnabled {
+                        Text(model.camera.tracking.values.contains(.selected) ? "A seguir" :
+                             "Toca numa pessoa para testar o seguimento")
+                            .font(.caption).foregroundStyle(Palette.mint)
+                    }
                     Text("\(model.camera.phase.caption) · \(model.camera.elapsed.clockText)")
                         .foregroundStyle(model.camera.phase == .recording ? Palette.recording : Palette.mint)
+                    if model.report.state == "checking" {
+                        Text("A conferir os dois ficheiros. Mantém a aplicação aberta.").font(.caption)
+                    }
                     Text(String(format: "H %.1f · V %.1f FPS · %d perdas", model.camera.horizontalFPS,
                                 model.camera.verticalFPS, model.camera.losses)).font(.caption.monospacedDigit())
                     Button("Parar o teste", role: .destructive) { model.cancel() }.buttonStyle(.bordered)
                 } else if model.finished {
                     ScrollView {
                         Text(model.report.state == "done" ? "Teste concluído" : "Teste interrompido")
-                        ForEach(model.report.results, id: \.profile) { item in
+                        if let note = model.report.note { Text(note).foregroundStyle(Palette.gold) }
+                        ForEach(Array(model.report.results.enumerated()), id: \.offset) { _, item in
                             VStack(alignment: .leading) {
-                                Text(item.profile).font(.headline)
+                                Text(item.profile + " · " + (item.route ?? "")).font(.headline)
+                                Text(item.status == "passed" ? "Verificado" : (item.status == "review" ? "Rever" : "Indisponível"))
                                 if let h = item.primary, let v = item.secondary {
                                     Text(String(format: "H %.2f · V %.2f FPS", h.fps, v.fps))
                                     Text("\(max(item.sensorDrops, item.sensorIntervalsMissing) + item.writerDrops + item.gpuDrops + item.otherDrops) perdas")
+                                    if let hGaps = h.longIntervals, let vGaps = v.longIntervals {
+                                        Text("Intervalos longos nos ficheiros · H \(hGaps) · V \(vGaps)")
+                                            .font(.caption).foregroundStyle(Palette.secondary)
+                                    }
                                 } else { Text("Sem dois vídeos válidos") }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
                         }
                     }
-                    Button("Abrir AppCam") { leave = true }.buttonStyle(.borderedProminent)
+                    Button("Abrir Daily Vlog") { leave = true }.buttonStyle(.borderedProminent)
                 } else {
-                    Text("Posiciona o iPhone na horizontal, com a câmara traseira virada para uma cena sem dados pessoais.")
-                    Text(model.profiles == [.mixedPro]
-                         ? "Um par de vídeos de até 10 segundos com câmara e microfone. Horizontal HEVC e vertical ProRes LT. O AppCam apaga os dois vídeos temporários. Só ficam as métricas."
-                         : "Ao iniciar, a câmara e o microfone captam até \(model.profiles.count) pares de vídeos de 10 segundos. Os ficheiros temporários são apagados após a medição. Só ficam as métricas. Nada é enviado para Fotos.")
-                        .font(.subheadline).foregroundStyle(Palette.secondary)
+                    ScrollView {
+                        Text("Coloca o iPhone de lado. Evita cenas e conversas privadas nas câmaras usadas.")
+                        Text(model.detail).font(.subheadline).foregroundStyle(Palette.secondary)
+                    }.frame(maxHeight: compact ? 120 : 180)
+                    if model.steps.contains(where: { $0.exerciseCrop }) {
+                        Toggle("Testar deteção local de pessoas", isOn: $model.tryTracking)
+                            .font(.footnote).tint(Palette.mint).frame(maxWidth: 350)
+                    }
                     Button("Iniciar teste local") { model.start() }.buttonStyle(.borderedProminent).tint(Palette.mint)
                         .foregroundStyle(.black)
-                    Button("Saltar e abrir AppCam") { leave = true }
+                    Button("Saltar e abrir Daily Vlog") { leave = true }
                 }
             }
-            .padding(20).multilineTextAlignment(.center)
+            .padding(compact ? 9 : 20).multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.base.ignoresSafeArea())
             .onAppear { model.present() }

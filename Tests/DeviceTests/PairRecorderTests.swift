@@ -171,6 +171,24 @@ final class PairRecorderTests: XCTestCase {
             try verifySound(asset: asset, track: audio)
         }
         XCTAssertEqual(timelines.first, timelines.last)
+        #if os(iOS)
+        // Simulate an interrupted write with real MOVs and an unfinished index.
+        // The entire folder is isolated from the owner's actual recordings.
+        var provisional = Segment(id: key, created: Date(), profile: .hd30)
+        provisional.reason = "Interrompida"
+        provisional.exported[.horizontal] = .pending
+        try SegmentFiles.persist(provisional, in: folder)
+        let recovered = try await SegmentStore.shared.load(in: folder)
+        let pair = try XCTUnwrap(recovered.first)
+        XCTAssertEqual(pair.id, key)
+        XCTAssertEqual(Set(pair.playable), Set(VideoSide.allCases))
+        XCTAssertEqual(pair.exported[.horizontal], .uncertain)
+        XCTAssertEqual(pair.duration, 0.6, accuracy: 1.0 / 30)
+        XCTAssertTrue(pair.issues.isEmpty, pair.issues.description)
+        XCTAssertFalse(pair.isComplete)
+        let canExport = await SegmentStore.shared.autoExport(pair)
+        XCTAssertFalse(canExport)
+        #endif
     }
 
     private func decodedTimes(asset: AVAsset, track: AVAssetTrack, side: VideoSide,
@@ -371,7 +389,61 @@ extension PairRecorderTests {
         try await checkLiveWriter(compressed: true)
     }
 
-    private func checkLiveWriter(compressed: Bool) async throws {
+    func testPauseCompensatesBothTimestampsAndSharedAAC() async throws {
+        try await checkLiveWriter(compressed: false, pauseAt: 12)
+    }
+
+    func testPauseAfterOddTickPreservesEncoderPhaseAndVoice() async throws {
+        try await checkLiveWriter(compressed: true, pauseAt: 13)
+    }
+
+    func testStopWhilePausedUsesLastCommittedBoundary() async throws {
+        try await checkLiveWriter(compressed: false, pauseAt: 12, stopAtPause: true)
+    }
+
+    func testShiftedVoicePCMPreservesSamplesClockAndInput() throws {
+        let signal = try audioPacket(pts: 105, index: 0)
+        let level = try XCTUnwrap(AudioMeter.decibels(signal))
+        let shifted = try AudioPipeline.shifted(signal, by: CMTime(seconds: 5, preferredTimescale: 48000))
+        let output = try VoiceProcessor(MicrophoneFormat(shifted)).apply(shifted)
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(signal).seconds, 105)
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(output).seconds, 100)
+        XCTAssertEqual(CMSampleBufferGetNumSamples(output), 1600)
+        XCTAssertEqual(CMSampleBufferGetDuration(output), CMSampleBufferGetDuration(signal))
+        XCTAssertEqual(AudioMeter.decibels(signal), level)
+        XCTAssertNotEqual(AudioMeter.decibels(output), level)
+    }
+
+    func testMetalIndependentZoomAndBlackMatte() async throws {
+        let renderer = try makeRenderer()
+        let planes = try XCTUnwrap(renderer.planes)
+        let sensor = try surface(384, 216)
+        try fill(sensor)
+        let h = try surface(192, 108)
+        let v = try surface(108, 192)
+        var a = SensorFrame(pixel: sensor, pts: .zero, rotation: .up)
+        var b = a
+        a.plan = try ViewCrop(zoom: 2, center: Point2(0.25, 0.75)).plan(source: a.size, output: Size2(192, 108))
+        b.plan = try ViewCrop(zoom: 0.1).plan(source: b.size, output: Size2(108, 192))
+        let done = expectation(description: "Duas geometrias")
+        try planes.submit([(a, h), (b, v)], log: false) { ok in
+            XCTAssertTrue(ok)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        func value(_ out: CVPixelBuffer, _ x: Int, _ y: Int) throws -> UInt8 {
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(out, .readOnly), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+            let p = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(out, 0)).assumingMemoryBound(to: UInt8.self)
+            return p[y * CVPixelBufferGetBytesPerRowOfPlane(out, 0) + x]
+        }
+        XCTAssertEqual(try value(h, 150, 90), 40)
+        XCTAssertEqual(try value(v, 20, 10), 16)
+        XCTAssertEqual(try value(v, 20, 82), 40)
+        XCTAssertEqual(try value(v, 80, 110), 210)
+    }
+
+    private func checkLiveWriter(compressed: Bool, pauseAt: Int? = nil, stopAtPause: Bool = false) async throws {
         let renderer = try makeRenderer()
         let folder = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -380,31 +452,56 @@ extension PairRecorderTests {
         let profile = CaptureProfile(.hd, 60, .hd, 30)
         let recorder = try PairRecorder(key: key, directory: folder, profile: profile,
             firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue, live: true, useCompression: compressed,
-            onFailure: { error in XCTFail(error.localizedDescription) })
+            enhanceVoice: pauseAt != nil, onFailure: { error in XCTFail(error.localizedDescription) })
         let source = try surface(1920, 1080)
         try fill(source)
-        let ticks = 24
-        for index in 0..<ticks {
-            let pts = CMTime(value: Int64(6000 + index), timescale: 60)
+        let ticks = stopAtPause ? 12 : 24
+        var offset = 0
+        for index in 0..<24 {
+            if index == pauseAt {
+                let ready = expectation(description: "Writers paused after paired commit")
+                queue.sync { recorder.pause { ready.fulfill() } }
+                await fulfillment(of: [ready], timeout: 4)
+                try queue.sync {
+                    try recorder.receiveAudio(audioPacket(pts: 102, index: index))
+                    recorder.cameraDrop(discontinuity: true)
+                }
+                if stopAtPause { break }
+                queue.sync { recorder.resume() }
+                offset = 300
+            }
+            let pts = CMTime(value: Int64(6000 + index + offset), timescale: 60)
             let frame = SensorFrame(pixel: source, pts: pts, rotation: .right)
             try queue.sync {
-                if index > 0 && index % 2 == 0 { try recorder.receiveAudio(audioPacket(pts: pts.seconds, index: index / 2)) }
+                let local = offset == 0 ? index : index - (pauseAt ?? 0)
+                if index > 0 && local % 2 == 0 { try recorder.receiveAudio(audioPacket(pts: pts.seconds, index: index / 2)) }
                 try recorder.receiveSensors(SensorPair(first: frame, second: nil))
             }
-            // Pace synthetic buffers so the simulator never has to sustain 60 FPS.
+            // Wait for the first uncompressed pair to reach both actual writers.
+            // A simulator's cold GPU startup can outlast an arbitrary fixed delay.
+            if index == 0 && !compressed {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while !queue.sync(execute: { recorder.hasVideo }) && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(queue.sync { recorder.hasVideo })
+            }
+            // Source times remain 60 / 30 regardless of the host's scheduling.
             try await Task.sleep(for: .milliseconds(index == 0 ? 500 : 90))
         }
         let segment = await finish(recorder, queue: queue)
         XCTAssertEqual(segment.written.count, 2)
-        XCTAssertEqual(segment.soundPackets, 12)
-        XCTAssertEqual(segment.horizontalFrames, 24)
-        XCTAssertEqual(segment.verticalFrames, 12)
+        XCTAssertEqual(segment.pauses ?? 0, pauseAt != nil && !stopAtPause ? 1 : 0)
+        XCTAssertEqual(segment.duration, Double(ticks) / 60, accuracy: 0.0001)
+        XCTAssertEqual(segment.soundPackets, ticks / 2 + (pauseAt == 13 ? 1 : 0))
+        XCTAssertEqual(segment.horizontalFrames, ticks)
+        XCTAssertEqual(segment.verticalFrames, ticks / 2)
         XCTAssertEqual(segment.encoding?.direct, compressed)
         XCTAssertEqual(segment.encoding?.compressionErrors, 0)
         if compressed {
             XCTAssertTrue((1...RealtimeEncoder.maxPending).contains(segment.encoding?.peakPending ?? 0))
         }
-        XCTAssertEqual(segment.lossCount, 0)
+        XCTAssertEqual(segment.lossCount, 0, "GPU \(segment.droppedByGPU ?? 0), encoder \(segment.droppedByEncoder ?? 0), \(String(describing: segment.encoding))")
         XCTAssertTrue(segment.issues.isEmpty, segment.issues.joined())
         for side in VideoSide.allCases {
             let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
@@ -425,12 +522,23 @@ extension PairRecorderTests {
                 try VideoSampleTimes.forEach(in: sample) { pts.append($0) }
             }
             XCTAssertEqual(reader.status, .completed)
-            XCTAssertEqual(pts.count, side == .horizontal ? 24 : 12)
+            XCTAssertEqual(pts.count, side == .horizontal ? ticks : ticks / 2)
             XCTAssertEqual(pts.count, Set(pts).count)
             for (index, time) in pts.enumerated() {
                 XCTAssertEqual(time, Double(index) / Double(profile[side].fps), accuracy: 0.0001)
             }
         }
+    }
+
+    func testCalibrationCompatibilityDoesNotEnableUnknownBuildsOrOldLT() {
+        XCTAssertTrue(EncoderSurvey.accepts(build: "6", current: "9", pro: false))
+        XCTAssertFalse(EncoderSurvey.accepts(build: "6", current: "9", pro: true))
+        for old in ["7", "8", "9"] {
+            XCTAssertTrue(EncoderSurvey.accepts(build: old, current: "9", pro: true))
+        }
+        XCTAssertFalse(EncoderSurvey.accepts(build: "9", current: "8", pro: true))
+        XCTAssertFalse(EncoderSurvey.accepts(build: "9", current: "10", pro: false))
+        XCTAssertFalse(EncoderSurvey.accepts(build: "5", current: "9", pro: false))
     }
 
     func testLTNeedsHeadroomAndASeparatePacedResult() {
@@ -620,3 +728,119 @@ extension PairRecorderTests {
         }
     }
 }
+
+extension PairRecorderTests {
+    func testCapacityResearchCannotEnableProductionFromProxyOrDualUHD() {
+        var survey = EncoderSurvey()
+        for (plan, dual) in [(EncoderPlan.hevcProxy, false), (.hevcLT, true)] {
+            for paced in [true, false] {
+                survey.runs.append(EncoderRun(plan: plan, dual: dual, status: "complete", hardware: true,
+                    framesH: 120, framesV: 120, seconds: paced ? 2 : 1.4, paced: paced))
+            }
+        }
+        XCTAssertNil(survey.proPlan)
+        XCTAssertNil(survey.choice(dual: true))
+        XCTAssertTrue(survey.overloaded.isEmpty)
+        XCTAssertEqual(EncoderPlan.hevcProxy.codec(.vertical), kCMVideoCodecType_AppleProRes422Proxy)
+    }
+}
+
+#if os(iOS)
+extension PairRecorderTests {
+    func testMotionPolicyHonorsFormatAndAvoidsCinematicLatencyOnFastAndDualModes() {
+        var available: [AVCaptureVideoStabilizationMode] = [.standard, .cinematic, .cinematicExtended]
+        func select(_ p: CaptureProfile, _ intensity: MotionIntensity, multi: Bool = false) -> AVCaptureVideoStabilizationMode {
+            CameraHardware.preferredStabilizer(available, profile: p, multi: multi, motion: intensity)
+        }
+        XCTAssertEqual(select(.mixed30, .calm), .standard)
+        XCTAssertEqual(select(.mixed30, .moving), .cinematic)
+        XCTAssertEqual(select(.mixed30, .strong), .cinematicExtended)
+        XCTAssertEqual(select(.hd30, .strong, multi: true), .standard)
+        XCTAssertEqual(select(.mixedPro, .strong), .standard)
+        XCTAssertEqual(select(CaptureProfile(.uhd, 30, .hd, 30, log: true), .strong), .standard)
+        if #available(iOS 26, *) {
+            available.append(.lowLatency)
+            XCTAssertEqual(select(.mixedPro, .strong), .lowLatency)
+            XCTAssertEqual(select(.hd30, .strong, multi: true), .lowLatency)
+        }
+        available = []
+        XCTAssertEqual(select(.mixed30, .strong), .off)
+    }
+
+    func testSoundOptionsMixWithoutForcingHeadsetVoiceProfile() {
+        for input in MicrophoneChoice.allCases {
+            let options = input.options
+            XCTAssertTrue(options.contains(.mixWithOthers))
+            XCTAssertTrue(options.contains(.allowBluetoothA2DP))
+            XCTAssertTrue(options.contains(.defaultToSpeaker))
+            if #available(iOS 26, *) {
+                XCTAssertEqual(options.contains(.bluetoothHighQualityRecording), input == .bluetooth)
+                XCTAssertEqual(input.mode, input == .bluetooth ? .default : .videoRecording)
+            }
+            XCTAssertFalse(options.contains(.duckOthers))
+            XCTAssertFalse(options.contains(.interruptSpokenAudioAndMixWithOthers))
+            XCTAssertEqual(options.contains(.allowBluetoothHFP), input == .bluetooth)
+        }
+        XCTAssertEqual(MicrophoneChoice.classify(.usbAudio), .external)
+        XCTAssertEqual(MicrophoneChoice.classify(.headsetMic), .external)
+        XCTAssertEqual(MicrophoneChoice.classify(.builtInMic), .builtIn)
+        XCTAssertEqual(MicrophoneChoice.classify(.bluetoothHFP), .bluetooth)
+    }
+
+    func testOnDeviceTrialOnlyUsesRequestedProfilesAndRealDurations() {
+        let suite = TrialStep.steps(for: "full")
+        XCTAssertTrue(TrialStep.steps(for: "unknown").isEmpty)
+        XCTAssertEqual(suite.filter { $0.seconds == 60 }.map(\.profile.fps), [30, 50, 60])
+        XCTAssertEqual(suite.filter { $0.seconds > 60 }.map(\.seconds), [300, 900, 1800])
+        XCTAssertTrue(suite.filter { $0.seconds > 60 }.allSatisfy { $0.profile == .mixedPro && $0.route == .rear })
+        XCTAssertTrue(suite.contains { $0.route.primary == .front && $0.exerciseCrop })
+        XCTAssertTrue(suite.contains { $0.route.secondary == .front && $0.exerciseCrop })
+        XCTAssertTrue(suite.contains { $0.route.secondary == .ultra && $0.exerciseCrop })
+        XCTAssertTrue(suite.contains { $0.pause })
+        XCTAssertFalse(suite.contains { $0.profile == .uhd60 })
+    }
+
+    func testMeasuredHistogramReadsReal420AndTenBitPlanes() throws {
+        for tenBit in [false, true] {
+            let buffer = try surface(96, 64, tenBit: tenBit)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            for y in 0..<64 {
+                let row = base.advanced(by: y * stride)
+                if tenBit {
+                    for x in 0..<96 {
+                        row.storeBytes(of: UInt16(126 << 8), toByteOffset: x * 2, as: UInt16.self)
+                    }
+                } else { memset(row, 126, 96) }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            let value = try XCTUnwrap(SceneAnalysis.measure(buffer))
+            XCTAssertEqual(value.average, 110.0 / 219.0, accuracy: 0.001)
+            XCTAssertEqual(value.display.filter { $0 > 0 }.count, 1)
+        }
+    }
+
+    func testLibraryIsolatesCorruptLegacyIndexAndKeepsOrphan() async throws {
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let legacy = try XCTUnwrap(SegmentKey(name: "AppCam_\(UUID().uuidString)_1"))
+        let orphan = SegmentKey()
+        let corrupt = Data("invalid index".utf8)
+        try corrupt.write(to: SegmentFiles.receipt(legacy, in: folder))
+        for id in [legacy, orphan] {
+            try Data().write(to: folder.appendingPathComponent(id.videoName(.vertical)))
+        }
+        let records = try await SegmentStore.shared.load(in: folder)
+        XCTAssertEqual(Set(records.map(\.id)), [legacy, orphan])
+        XCTAssertTrue(records.allSatisfy { !$0.isComplete && $0.playable.isEmpty && $0.exported[.vertical] == .uncertain })
+        let backup = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("backup-") })
+        XCTAssertEqual(try Data(contentsOf: backup), corrupt)
+        let again = try await SegmentStore.shared.load(in: folder)
+        XCTAssertEqual(again.count, 2)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix("backup-") }.count, 1)
+    }
+}
+#endif

@@ -82,6 +82,15 @@ struct StorageBudget {
         return (bits * 11 + 79) / 80 * copies
     }
 
+    /// Temporary trials never use Photos. Include a second margin for
+    /// ProRes variability and closing the active fragments.
+    func trialBytes(seconds: Int) -> Int64? {
+        guard [10, 60, 300, 900, 1800].contains(seconds) else { return nil }
+        let bits = Int64(profile.totalBitRate + 384_000)
+        let margin = profile.quality == .proResLT ? 12 : 11
+        return (bits * Int64(margin) / 80) * Int64(seconds) + reserve
+    }
+
     var reserve: Int64 { max(300 * 1024 * 1024, 25 * bytesPerSecond) }
     var minimum: Int64 { max(600 * 1024 * 1024, reserve + 15 * bytesPerSecond) }
 
