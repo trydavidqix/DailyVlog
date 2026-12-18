@@ -643,6 +643,10 @@ final class PairRecorder {
         if audio.discontinuities > 0 { segment.note("Foram detetadas interrupções no som.") }
         if !hasVideo { segment.note("Não foi possível gravar o primeiro par de imagens.") }
         if horizontal.audioCount != vertical.audioCount { segment.note("Os dois destinos receberam áudio diferente.") }
+        // Compressed and drained frames are appended after the last pair confirmation.
+        // The receipt must match what each file actually holds.
+        segment.horizontalFrames = horizontal.videoCount
+        segment.verticalFrames = vertical.videoCount
         closing = true
         let group = DispatchGroup()
         for channel in [horizontal, vertical] {
