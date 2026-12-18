@@ -44,6 +44,31 @@ xcodebuild -quiet -project AppCam.xcodeproj -scheme AppCam -configuration Debug 
 if [[ -d "$result" ]]; then
     xcrun xcresulttool get test-results summary --path "$result" > "$work/summary.json"
     cat "$work/summary.json"
+    # The summary keeps one message per test. Print every failure message.
+    if xcrun xcresulttool get test-results tests --path "$result" > "$work/tests.json" 2>/dev/null; then
+        python3 - "$work/tests.json" <<'TREE' || true
+import json
+import sys
+
+with open(sys.argv[1]) as source:
+    tree = json.load(source)
+
+def walk(node, path):
+    name = node.get("name", "")
+    children = node.get("children", [])
+    if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
+        print("FAILED " + "/".join(path + [name]))
+        for child in children:
+            if child.get("nodeType") == "Failure Message":
+                print("  - " + child.get("name", ""))
+    inner = path + [name] if node.get("nodeType") in ("Test Suite", "Unit test bundle") else path
+    for child in children:
+        walk(child, inner)
+
+for node in tree.get("testNodes", []):
+    walk(node, [])
+TREE
+    fi
     if [[ "$status" == 0 ]]; then
         python3 - "$work/summary.json" <<'PY'
 import json
