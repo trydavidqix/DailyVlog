@@ -487,7 +487,13 @@ extension PairRecorderTests {
                 XCTAssertTrue(queue.sync { recorder.hasVideo })
             }
             // Source times remain 60 / 30 regardless of the host's scheduling.
+            // A shared CI simulator can stall Metal for longer than any fixed delay,
+            // and the live recorder then drops frames by design. Pace on completion.
             try await Task.sleep(for: .milliseconds(index == 0 ? 500 : 90))
+            let idle = ContinuousClock.now.advanced(by: .seconds(3))
+            while !queue.sync(execute: { recorder.gpuIdle }) && ContinuousClock.now < idle {
+                try await Task.sleep(for: .milliseconds(10))
+            }
         }
         let segment = await finish(recorder, queue: queue)
         XCTAssertEqual(segment.written.count, 2)
