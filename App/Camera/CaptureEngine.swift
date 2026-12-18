@@ -147,6 +147,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             if state.kind == .photo || state.route.isMulti || (route != nil && state.route.primary == .front) {
                 next.log = false
             }
+            // HDR is offered with one camera only. The front camera may support it.
+            if state.kind == .photo || state.route.isMulti { next.hdr = false }
             state.message = nil
             configure(next)
         }
@@ -624,6 +626,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 configure(sdr)
                 return
             }
+            if state.profile.hdr && !PlaneRenderer.hasHLG(pixel) {
+                if writing { throw RecordingError.camera("O iPhone interrompeu o sinal HDR.") }
+                var sdr = state.profile
+                sdr.hdr = false
+                state.message = "O sinal HDR não foi confirmado. Reposto SDR."
+                configure(sdr)
+                return
+            }
             let firstRotation = take?.orientation ?? state.conditions.rotation
             let otherRotation = take?.secondaryOrientation ?? state.conditions.secondaryRotation ?? firstRotation
             let sensor = SensorFrame(pixel: pixel, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
@@ -696,7 +706,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 state.tracking[key] = nil
             }
         }
-        let clean = single && state.profile.fps <= 30 && !state.profile.log &&
+        let clean = single && state.profile.fps <= 30 && !state.profile.tenBit &&
             state.profile.quality != .eco && state.conditions.load == .normal
         let strength: Float = clean && state.scene == .low ? 0.34 : 0
         denoise = clean ? denoise + 0.12 * (strength - denoise) : 0

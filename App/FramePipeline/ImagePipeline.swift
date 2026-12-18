@@ -225,7 +225,15 @@ final class PlaneRenderer {
         return CFEqual(tag, kCVImageBufferLogTransferFunction_AppleLog)
     }
 
-    static func tag(_ destination: CVPixelBuffer, like source: CVPixelBuffer, log: Bool) throws {
+    /// HLG buffers from an HDR capture format, in either 10-bit layout.
+    static func hasHLG(_ source: CVPixelBuffer) -> Bool {
+        guard [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange]
+                .contains(CVPixelBufferGetPixelFormatType(source)),
+              let tag = CVBufferCopyAttachment(source, kCVImageBufferTransferFunctionKey, nil) else { return false }
+        return CFEqual(tag, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+    }
+
+    static func tag(_ destination: CVPixelBuffer, like source: CVPixelBuffer, log: Bool, hdr: Bool = false) throws {
         CVBufferRemoveAllAttachments(destination)
         let keys = [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey]
         for key in keys {
@@ -239,13 +247,16 @@ final class PlaneRenderer {
             }
             CVBufferSetAttachment(destination, kCVImageBufferLogTransferFunctionKey,
                                   kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
+        } else if hdr && !hasHLG(source) {
+            throw RecordingError.camera("O sensor não confirmou o sinal HDR HLG de 10 bits.")
         }
     }
 
     /// Retain the source IOSurfaces and CVMetalTexture wrappers until GPU completion.
     /// The caller bounds in-flight frames and commits completed buffers in PTS order.
-    func submit(_ work: [(SensorFrame, CVPixelBuffer)], log: Bool,
+    func submit(_ work: [(SensorFrame, CVPixelBuffer)], log: Bool, hdr: Bool = false,
                 completion: @escaping (Bool) -> Void) throws {
+        let deep = log || hdr
         guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
             throw RecordingError.capacity("Sem capacidade para processar o vídeo em Metal.")
         }
@@ -255,31 +266,31 @@ final class PlaneRenderer {
             for (frame, output) in work {
                 let input = frame.pixel
                 let full = CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                let output422 = !log && CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-                let chroma422 = log && CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-                let expected = log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let output422 = !deep && CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+                let chroma422 = deep && CVPixelBufferGetPixelFormatType(input) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+                let expected = deep ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 guard CVPixelBufferGetPlaneCount(input) == 2, CVPixelBufferGetPlaneCount(output) == 2,
                       CVPixelBufferGetPixelFormatType(output) == expected || output422,
-                      CVPixelBufferGetPixelFormatType(input) == expected || chroma422 || (full && !log) else {
+                      CVPixelBufferGetPixelFormatType(input) == expected || chroma422 || (full && !deep) else {
                     throw RecordingError.camera("A câmara mudou o formato de cor.")
                 }
-                try Self.tag(output, like: input, log: log)
+                try Self.tag(output, like: input, log: log, hdr: hdr)
                 let size = Size2(Double(CVPixelBufferGetWidth(output)), Double(CVPixelBufferGetHeight(output)))
                 let plan = try frame.plan ?? ViewCrop().plan(source: frame.rotation.orientedSize(frame.size), output: size)
                 guard plan.output == size, plan.source == frame.rotation.orientedSize(frame.size) else {
                     throw RecordingError.camera("O enquadramento não corresponde ao formato da câmara.")
                 }
                 var (rowX, rowY) = plan.textureRows
-                if !log { rowY.w = max(0, min(0.5, frame.denoise)) }
+                if !deep { rowY.w = max(0, min(0.5, frame.denoise)) }
                 encoder.setBytes(&rowX, length: MemoryLayout.size(ofValue: rowX), index: 1)
                 encoder.setBytes(&rowY, length: MemoryLayout.size(ofValue: rowY), index: 2)
                 for plane in 0...1 {
-                    let format: MTLPixelFormat = log ? (plane == 0 ? .r16Unorm : .rg16Unorm) :
+                    let format: MTLPixelFormat = deep ? (plane == 0 ? .r16Unorm : .rg16Unorm) :
                         (plane == 0 ? .r8Unorm : .rg8Unorm)
                     let src = try texture(input, plane: plane, format: format, keep: &keep)
                     let destinationFormat: MTLPixelFormat = output422 ? (plane == 0 ? .r16Unorm : .rg16Unorm) : format
                     let dst = try texture(output, plane: plane, format: destinationFormat, keep: &keep)
-                    let layout: UInt32 = output422 ? (plane == 0 ? 3 : 4) : (chroma422 && plane == 1 ? 2 : (log ? 1 : 0))
+                    let layout: UInt32 = output422 ? (plane == 0 ? 3 : 4) : (chroma422 && plane == 1 ? 2 : (deep ? 1 : 0))
                     var flags = SIMD4<UInt32>(UInt32(frame.rotation.rawValue / 90), full ? 1 : 0,
                                               UInt32(plane), layout)
                     encoder.setTexture(src, index: 0)

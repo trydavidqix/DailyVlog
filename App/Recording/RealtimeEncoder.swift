@@ -26,7 +26,7 @@ enum EncoderPlan: String, Codable, CaseIterable, Sendable {
     static func selected(for p: CaptureProfile) -> Self {
         if p == .mixedPro { return EncoderSurvey.load(pro: true)?.proPlan ?? .hevcLT422 }
         guard p.horizontal.resolution == .uhd && p.minimumFPS == 60 &&
-                p.quality == .standard && !p.log else { return .hevcPeak }
+                p.quality == .standard && !p.tenBit else { return .hevcPeak }
         return EncoderSurvey.load()?.choice(dual: p.vertical.resolution == .uhd) ?? .hevcPeak
     }
 }
@@ -139,8 +139,27 @@ final class RealtimeEncoder {
     let hardwareConfirmed: Bool
 
     static func preferred(_ profile: CaptureProfile) -> Bool {
-        profile.fps == 60 && profile.isUHD && !profile.log
+        profile.fps == 60 && profile.isUHD && !profile.tenBit
     }
+
+    /// ProRes needs the hardware ProRes engine of an iPhone Pro. iOS has no
+    /// software fallback. Opens one 4K HQ session once and caches the answer.
+    static let hardwareProRes: Bool = {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        guard #available(iOS 17.4, *) else { return false }
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: 3840, height: 2160,
+            codecType: kCMVideoCodecType_AppleProRes422HQ, encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &session)
+        guard status == noErr, let session else { return false }
+        defer { VTCompressionSessionInvalidate(session) }
+        return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+        #endif
+    }()
 
     /// Use the same dimensions, pixel layout, codec and rate for preflight
     /// and for the live compression sessions. No software fallback on device.
@@ -151,9 +170,11 @@ final class RealtimeEncoder {
         let plan = strategy ?? (calibrated ? EncoderPlan.selected(for: profile) : .original)
         self.plan = plan
         forceInterval = plan.lowLatency ? mode.fps * 2 : 0
-        let codec = calibrated ? plan.codec(side) :
-            (MovieChannel.codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264)
+        let writerCodec = MovieChannel.codec(profile, side: side)
+        let codec = calibrated ? plan.codec(side) : (writerCodec == .proRes422HQ ? kCMVideoCodecType_AppleProRes422HQ :
+            (writerCodec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264))
         let isLT = codec == kCMVideoCodecType_AppleProRes422LT || codec == kCMVideoCodecType_AppleProRes422Proxy
+        let isProRes = isLT || codec == kCMVideoCodecType_AppleProRes422HQ
         pixelType = isLT && plan == .hevcLT422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :
             MovieChannel.pixelType(for: profile)
         worker = DispatchQueue(label: "appcam.video." + side.rawValue, qos: .userInitiated)
@@ -194,8 +215,8 @@ final class RealtimeEncoder {
         if plan.lowLatency {
             settings.removeValue(forKey: kVTCompressionPropertyKey_MaxKeyFrameInterval as String)
         }
-        if profile.log { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
-        if isLT {
+        if profile.tenBit { settings[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main10_AutoLevel }
+        if isProRes {
             // ProRes is intra-frame, with its own variable rate. AVC/HEVC
             // inter-frame keys and the user's HEVC bitrate don't apply.
             _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -213,15 +234,19 @@ final class RealtimeEncoder {
         speedHint = direct && VTSessionSetProperty(candidate,
             key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue) == noErr
         if direct {
-            if !isLT {
+            if !isProRes {
                 _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 3 as CFNumber)
             }
-            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_ColorPrimaries,
-                                     value: kCVImageBufferColorPrimaries_ITU_R_709_2)
-            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_TransferFunction,
-                                     value: kCVImageBufferTransferFunction_ITU_R_709_2)
-            _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_YCbCrMatrix,
-                                     value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            // Apple Log keeps the attachments of its source buffers.
+            if !profile.log {
+                let hdr = profile.hdr
+                _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_ColorPrimaries,
+                    value: hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2)
+                _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_TransferFunction,
+                    value: hdr ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_ITU_R_709_2)
+                _ = VTSessionSetProperty(candidate, key: kVTCompressionPropertyKey_YCbCrMatrix,
+                    value: hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            }
         }
         guard VTCompressionSessionPrepareToEncodeFrames(candidate) == noErr else { throw unavailable }
         #if targetEnvironment(simulator)
@@ -233,7 +258,7 @@ final class RealtimeEncoder {
                                          allocator: kCFAllocatorDefault, valueOut: &value)
         hardwareConfirmed = read == noErr && (value?.takeRetainedValue() as? Bool) == true
         #endif
-        if plan.proRes && !hardwareConfirmed { throw unavailable }
+        if (plan.proRes || isProRes) && !hardwareConfirmed { throw unavailable }
         session = candidate
         keep = true
     }

@@ -37,7 +37,8 @@ final class MovieChannel: RecordingSink {
 
     static func codec(_ profile: CaptureProfile, side: VideoSide) -> AVVideoCodecType {
         if profile == .mixedPro && side == .vertical { return .proRes422LT }
-        return profile.log || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
+        if profile.quality == .proResHQ { return .proRes422HQ }
+        return profile.tenBit || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
     }
 
     static func settings(_ profile: CaptureProfile, side: VideoSide) -> [String: Any] {
@@ -49,7 +50,7 @@ final class MovieChannel: RecordingSink {
             AVVideoMaxKeyFrameIntervalKey: mode.fps * 2,
             AVVideoAllowFrameReorderingKey: false
         ]
-        if profile.log {
+        if profile.tenBit {
             compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel
         }
         var result: [String: Any] = [
@@ -57,9 +58,18 @@ final class MovieChannel: RecordingSink {
             AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
             AVVideoCompressionPropertiesKey: compression
         ]
-        if profile == .mixedPro && side == .vertical { result.removeValue(forKey: AVVideoCompressionPropertiesKey) }
+        // ProRes is intra-frame with its own rate: HEVC keys don't apply.
+        if codec(profile, side: side) != .hevc && codec(profile, side: side) != .h264 {
+            result.removeValue(forKey: AVVideoCompressionPropertiesKey)
+        }
         // Log inherits the original 10-bit Apple Log/BT.2020 attachments.
-        if !profile.log {
+        if profile.hdr {
+            result[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        } else if !profile.log {
             result[AVVideoColorPropertiesKey] = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -70,7 +80,7 @@ final class MovieChannel: RecordingSink {
     }
 
     static func pixelType(for profile: CaptureProfile) -> OSType {
-        profile.log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        profile.tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
     /// Probe both encoders concurrently, then free them before creating AVAssetWriters.
@@ -79,7 +89,7 @@ final class MovieChannel: RecordingSink {
         #if targetEnvironment(simulator)
         return true
         #else
-        guard #available(iOS 17.4, *) else { return !profile.log && !profile.isUHD }
+        guard #available(iOS 17.4, *) else { return !profile.tenBit && !profile.isUHD }
         do {
             let pair = try VideoSide.allCases.map {
                 try RealtimeEncoder(profile, side: $0, direct: RealtimeEncoder.preferred(profile))

@@ -344,8 +344,9 @@ struct CameraDetails: View {
                     if state.kind == .video {
                         ForEach(VideoSide.allCases) { side in
                             let type = MovieChannel.codec(state.profile, side: side)
-                            let codec = type == .proRes422LT ? "ProRes 422 LT" : (type == .hevc ? "HEVC" : "H.264")
-                            LabeledContent(side.ratio, value: codec + (state.profile.log ? " · Apple Log 10 bits" : " · SDR"))
+                            let codec = type == .proRes422HQ ? "ProRes 422 HQ" :
+                                (type == .proRes422LT ? "ProRes 422 LT" : (type == .hevc ? "HEVC" : "H.264"))
+                            LabeledContent(side.ratio, value: codec + " · " + state.profile.colorTitle)
                         }
                     } else { LabeledContent("Foto", value: "JPEG · sRGB") }
                     LabeledContent("Som", value: state.audioReady ? "Microfone · AAC" : "Indisponível")

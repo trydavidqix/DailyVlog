@@ -54,6 +54,7 @@ struct CameraCapabilities {
     var stabilizationModes = [String]()
     var adaptiveStabilization = false
     var log = false
+    var hdr = false
     var logSensorFormats: [UInt32] = []
     var unstableProfiles: [String] = []
     var alternateColorProfiles: [CaptureProfile] = []
@@ -85,6 +86,7 @@ private struct FormatKey: Hashable {
     let fps: Int
     let eco: Bool
     let log: Bool
+    let hdr: Bool
 
     init(_ p: CaptureProfile, multi: Bool) {
         width = multi ? p.horizontal.resolution.width : p.width
@@ -92,6 +94,7 @@ private struct FormatKey: Hashable {
         fps = p.fps
         eco = !multi && !p.isUHD && p.quality == .eco
         log = p.log
+        hdr = p.hdr
     }
 }
 
@@ -170,6 +173,10 @@ final class CameraHardware {
                 // The sensor's native FourCC and the video output format may differ.
                 // Require a genuine Apple Log mode here, then 10-bit YCbCr at the output.
                 guard #available(iOS 17.4, *), !multi, format.supportedColorSpaces.contains(.appleLog) else { continue }
+            } else if p.hdr {
+                // One camera only: HLG with BT.2020 on a 10-bit sensor format.
+                guard !multi, type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                      format.supportedColorSpaces.contains(.HLG_BT2020) else { continue }
             } else {
                 guard full || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                       format.supportedColorSpaces.contains(.sRGB) else { continue }
@@ -189,7 +196,7 @@ final class CameraHardware {
                 rank = score
             }
             if !full { rank += 15 }
-            if p.log && type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange { rank += 200 }
+            if p.tenBit && type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange { rank += 200 }
             if rank > bestRank { bestRank = rank; best = format }
         }
         return best
@@ -197,6 +204,7 @@ final class CameraHardware {
 
     func start(requested: CaptureProfile, route: CameraRoute, kind: CaptureKind, controls: Controls,
                delegate: Delegate, samples: DispatchQueue) throws -> (CaptureProfile, CameraCapabilities, Conditions) {
+        var requested = requested
         dispatchPrecondition(condition: .onQueue(queue))
         let enableMic = kind == .video && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         stop(keepAudio: enableMic)
@@ -217,6 +225,14 @@ final class CameraHardware {
             caps.log = !logFormats.isEmpty
         }
         guard !requested.log || caps.log else { throw RecordingError.camera("Apple Log indisponível nesta configuração.") }
+        if !multi, kind == .video {
+            caps.hdr = primary.formats.contains { format in
+                format.supportedColorSpaces.contains(.HLG_BT2020) &&
+                    CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            }
+        }
+        // A lens or camera without HLG formats falls back to SDR instead of failing.
+        if requested.hdr && !caps.hdr { requested.hdr = false }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
         defer { try? FileManager.default.removeItem(at: url) }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
@@ -226,15 +242,18 @@ final class CameraHardware {
         let restricted = route == .rear && kind == .video ? TrialReport.restrictedModes() : []
         caps.unstableProfiles = restricted.sorted()
         func excluded(_ p: CaptureProfile) -> Bool {
-            if p.quality == .proResLT { return restricted.contains(p.label) }
-            guard !p.log, !restricted.isEmpty else { return false }
+            if p.quality.proRes { return restricted.contains(p.label) }
+            guard !p.tenBit, !restricted.isEmpty else { return false }
             var normal = p
             normal.quality = .standard
             return restricted.contains(normal.label)
         }
-        var candidates = CaptureProfile.choices(log: requested.log)
-        if !requested.log && kind == .video && route == .rear && EncoderSurvey.load(pro: true)?.proPlan != nil {
+        var candidates = CaptureProfile.choices(log: requested.log, hdr: requested.hdr)
+        if !requested.tenBit && kind == .video && route == .rear && EncoderSurvey.load(pro: true)?.proPlan != nil {
             candidates.append(.mixedPro)
+        }
+        if !requested.tenBit && kind == .video && !multi && Self.proResStorage && RealtimeEncoder.hardwareProRes {
+            candidates.append(.proRes4K)
         }
         let modes = candidates.filter { p in
             if excluded(p) { return false }
@@ -250,17 +269,21 @@ final class CameraHardware {
             guard formatTable[key] != nil else { return false }
             if p == .mixedPro { return true } // The measured VT path writes compressed MOV samples.
             return kind == .photo || VideoSide.allCases.allSatisfy { side in
-                let identifier = side.id + p[side].id + String(p.quality.rawValue)
+                let identifier = side.id + p[side].id + String(p.quality.rawValue) + Self.colorKey(p)
                 if let cached = encoderTable[identifier] { return cached }
                 let ok = writer.canApply(outputSettings: MovieChannel.settings(p, side: side), forMediaType: .video)
                 encoderTable[identifier] = ok
                 return ok
             }
         }
-        if caps.log {
+        if caps.log || caps.hdr {
             var valid = [FormatKey: Bool]()
             var sideValidation = [String: Bool]()
-            caps.alternateColorProfiles = CaptureProfile.choices(log: !requested.log).filter { p in
+            // The other colour families this camera offers: SDR, Apple Log, HDR.
+            let families = [(false, false), (true, false), (false, true)].filter { family in
+                (family.0 != requested.log || family.1 != requested.hdr) && (!family.0 || caps.log) && (!family.1 || caps.hdr)
+            }
+            caps.alternateColorProfiles = families.flatMap { CaptureProfile.choices(log: $0.0, hdr: $0.1) }.filter { p in
                 if excluded(p) { return false }
                 let key = FormatKey(p, multi: false)
                 if valid[key] == nil {
@@ -269,14 +292,20 @@ final class CameraHardware {
                 }
                 guard valid[key] == true else { return false }
                 return VideoSide.allCases.allSatisfy { side in
-                    let identifier = side.id + p[side].id + String(p.quality.rawValue)
+                    let identifier = side.id + p[side].id + String(p.quality.rawValue) + Self.colorKey(p)
                     if let cached = sideValidation[identifier] { return cached }
                     let ok = writer.canApply(outputSettings: MovieChannel.settings(p, side: side), forMediaType: .video)
                     sideValidation[identifier] = ok
                     return ok
                 }
             }
-            if !requested.log { caps.log = !caps.alternateColorProfiles.isEmpty }
+            if !requested.log { caps.log = caps.alternateColorProfiles.contains { $0.log } }
+            if !requested.hdr { caps.hdr = caps.alternateColorProfiles.contains { $0.hdr } }
+        }
+        // Leaving a fixed ProRes profile lands on the standard HEVC pair, not on "Alta".
+        if requested.quality.proRes && !modes.contains(requested),
+           let plain = [CaptureProfile.mixed30, .hd30].first(where: modes.contains) {
+            requested = plain
         }
         guard let initial = requested.bestAvailable(in: modes) ?? modes.first(where: { $0 == .hd30 }) ?? modes.first,
               let initialFormats = formatTable[FormatKey(initial, multi: multi)] else {
@@ -314,8 +343,11 @@ final class CameraHardware {
             // sessions on every slider change. Remove rejected configurations.
             while !MovieChannel.canPrepareEncoders(profile) {
                 let rejected = profile
-                eligible.removeAll { $0.horizontal.resolution == rejected.horizontal.resolution &&
-                    $0.vertical.resolution == rejected.vertical.resolution && $0.fps >= rejected.fps }
+                // A refused ProRes session says nothing about HEVC at the same size.
+                if rejected.quality.proRes { eligible.removeAll { $0 == rejected } } else {
+                    eligible.removeAll { $0.horizontal.resolution == rejected.horizontal.resolution &&
+                        $0.vertical.resolution == rejected.vertical.resolution && $0.fps >= rejected.fps }
+                }
                 guard let safe = rejected.nextLower(in: eligible) else {
                     throw RecordingError.capacity("O iPhone não conseguiu reservar os dois codificadores.")
                 }
@@ -443,6 +475,14 @@ final class CameraHardware {
         session.addConnection(connection)
     }
 
+    private static func colorKey(_ p: CaptureProfile) -> String { p.log ? "L" : (p.hdr ? "H" : "") }
+
+    /// Apple limits 4K ProRes to iPhones with 256 GB or more.
+    private static var proResStorage: Bool {
+        let values = try? URL.documentsDirectory.resourceValues(forKeys: [.volumeTotalCapacityKey])
+        return (values?.volumeTotalCapacity ?? 0) >= 200_000_000_000
+    }
+
     private func tune(_ camera: AVCaptureDevice, format: AVCaptureDevice.Format, profile: CaptureProfile,
                       controls: Controls?) throws {
         try camera.lockForConfiguration()
@@ -450,7 +490,7 @@ final class CameraHardware {
         camera.activeFormat = format
         camera.automaticallyAdjustsVideoHDREnabled = false
         if camera.isVideoHDREnabled && format.isVideoHDRSupported { camera.isVideoHDREnabled = false }
-        camera.activeColorSpace = profile.log ? .appleLog : .sRGB
+        camera.activeColorSpace = profile.log ? .appleLog : (profile.hdr ? .HLG_BT2020 : .sRGB)
         let duration = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
         camera.activeVideoMinFrameDuration = duration
         camera.activeVideoMaxFrameDuration = duration
@@ -459,7 +499,7 @@ final class CameraHardware {
         // during high-rate, MultiCam, Log or manually timed capture.
         if camera.isLowLightBoostSupported {
             camera.automaticallyEnablesLowLightBoostWhenAvailable = profile.fps <= 30 &&
-                !profile.log && devices.count == 1 && controls?.iso == nil
+                !profile.tenBit && devices.count == 1 && controls?.iso == nil
         }
         if let controls { applyControls(controls, camera: camera, ramp: false) }
     }
@@ -538,9 +578,9 @@ final class CameraHardware {
             let supported = pipe.availableVideoPixelFormatTypes
             let actual: OSType
             if supported.contains(expected) { actual = expected }
-            else if profile.log && supported.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
+            else if profile.tenBit && supported.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
                 actual = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-            } else if !profile.log && supported.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            } else if !profile.tenBit && supported.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
                 actual = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             } else { throw RecordingError.camera("Não há uma saída YCbCr compatível com este perfil.") }
             pipe.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: actual]

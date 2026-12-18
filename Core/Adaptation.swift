@@ -77,8 +77,8 @@ struct StorageBudget {
     private var bytesPerSecond: Int64 {
         // Two video encoders, two AAC tracks (up to 192 kb/s each), 10% margin.
         let bits = Int64(profile.totalBitRate + 384_000)
-        // In the large LT mode reserve a second copy for automatic Photos import.
-        let copies: Int64 = profile.quality == .proResLT ? 2 : 1
+        // In the large ProRes modes reserve a second copy for automatic Photos import.
+        let copies: Int64 = profile.quality.proRes ? 2 : 1
         return (bits * 11 + 79) / 80 * copies
     }
 
@@ -87,7 +87,7 @@ struct StorageBudget {
     func trialBytes(seconds: Int) -> Int64? {
         guard [10, 60, 300, 900, 1800].contains(seconds) else { return nil }
         let bits = Int64(profile.totalBitRate + 384_000)
-        let margin = profile.quality == .proResLT ? 12 : 11
+        let margin = profile.quality.proRes ? 12 : 11
         return (bits * Int64(margin) / 80) * Int64(seconds) + reserve
     }
 

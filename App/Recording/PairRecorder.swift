@@ -288,6 +288,9 @@ final class PairRecorder {
                 if profile.log && !PlaneRenderer.hasLog(source.pixel) {
                     throw RecordingError.camera("O sinal Apple Log não foi confirmado pela câmara.")
                 }
+                if profile.hdr && !PlaneRenderer.hasHLG(source.pixel) {
+                    throw RecordingError.camera("O sinal HDR não foi confirmado pela câmara.")
+                }
                 images.append((channel, source.pixel, source.pts))
             } else {
                 guard let surface = try channel.reserveForLive() else {
@@ -306,7 +309,7 @@ final class PairRecorder {
             submitted += 1
             complete(frame, success: true)
         } else {
-            try planes.submit(work, log: profile.log) { [weak self] success in
+            try planes.submit(work, log: profile.log, hdr: profile.hdr) { [weak self] success in
                 self?.queue.async { [weak self] in self?.complete(frame, success: success) }
             }
             submitted += 1

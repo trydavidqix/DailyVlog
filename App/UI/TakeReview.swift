@@ -248,9 +248,9 @@ struct TakeReview: View {
     }
 
     /// Two cameras only: one camera gives two crops of the same image.
-    /// Apple Log is excluded because the combined movie is rendered in SDR.
+    /// 10-bit takes (Apple Log, HDR) are excluded: the combined movie is SDR.
     private func canCombine(_ segment: Segment) -> Bool {
-        segment.cameraMode?.contains(" + ") == true && segment.profile?.log != true &&
+        segment.cameraMode?.contains(" + ") == true && segment.profile?.tenBit != true &&
             VideoSide.allCases.allSatisfy { segment.playable.contains($0) }
     }
 
