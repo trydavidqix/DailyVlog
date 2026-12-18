@@ -59,6 +59,32 @@ struct AudioPipeline {
         lastPacketEnd = nil
     }
 
+    /// A zeroed copy of a PCM packet at a new time. Timelapse takes carry silence,
+    /// so the writers still receive continuous AAC that covers every frame.
+    static func silent(like packet: CMSampleBuffer, at time: CMTime) throws -> CMSampleBuffer {
+        let failure = RecordingError.audio("Não foi possível preparar o som do timelapse.")
+        guard let format = CMSampleBufferGetFormatDescription(packet),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM, asbd.mBytesPerFrame > 0, time.isNumeric else { throw failure }
+        let frames = CMSampleBufferGetNumSamples(packet)
+        guard frames > 0 else { throw failure }
+        let planes = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 ? Int(asbd.mChannelsPerFrame) : 1
+        let length = frames * Int(asbd.mBytesPerFrame) * planes
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
+                  blockLength: length, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                  offsetToData: 0, dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag,
+                  blockBufferOut: &block) == kCMBlockBufferNoErr, let block,
+              CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0,
+                                         dataLength: length) == kCMBlockBufferNoErr else { throw failure }
+        var result: CMSampleBuffer?
+        guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault,
+                  dataBuffer: block, formatDescription: format, sampleCount: frames,
+                  presentationTimeStamp: time, packetDescriptions: nil,
+                  sampleBufferOut: &result) == noErr, let result else { throw failure }
+        return result
+    }
+
     static func shifted(_ packet: CMSampleBuffer, by offset: CMTime) throws -> CMSampleBuffer {
         if offset == .zero { return packet }
         var timing = CMSampleTimingInfo()

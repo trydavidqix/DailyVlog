@@ -102,6 +102,8 @@ struct CameraState {
     var take: UUID?
     /// Set once a take is checked and on disk, for the review sheet.
     var finishedTake: UUID?
+    /// Timelapse speed for the next take, or nil for real time.
+    var timelapse: Int?
 
     var canStart: Bool {
         guard phase == .ready, videoReady, conditions.load < .critical else { return false }
