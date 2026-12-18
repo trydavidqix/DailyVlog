@@ -10,14 +10,16 @@ enum Resolution: Int, CaseIterable, Codable, Hashable, Identifiable, Comparable,
 }
 
 enum EncodingQuality: Int, Codable, CaseIterable, Identifiable, Sendable {
-    case eco, standard, high, proResLT
+    case eco, standard, high, proResLT, proResHQ
     var id: Int { rawValue }
+    var proRes: Bool { self == .proResLT || self == .proResHQ }
     var title: String {
         switch self {
         case .eco: return "Eco"
         case .standard: return "Normal"
         case .high: return "Alta"
         case .proResLT: return "ProRes LT"
+        case .proResHQ: return "ProRes HQ"
         }
     }
 }
@@ -33,6 +35,8 @@ struct OutputMode: Codable, Hashable, Sendable, Identifiable {
         switch quality {
         case .standard: return baseline * 1_000_000
         case .proResLT: return resolution == .uhd ? 60_000_000 : 204_000_000
+        // Apple ProRes white paper targets at 29.97 FPS, scaled with the rate.
+        case .proResHQ: return (resolution == .uhd ? 884_000_000 : 220_000_000) * max(fps, 1) / 30
         case .high: return baseline * 1_350_000
         case .eco: return baseline * 1_000_000 * 2 / 3
         }
@@ -46,14 +50,21 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var vertical: OutputMode
     var quality: EncodingQuality
     var log: Bool
+    /// HLG with BT.2020 primaries, 10-bit HEVC. Never combined with Apple Log.
+    var hdr: Bool
 
     init(_ h: Resolution, _ hFPS: Int, _ v: Resolution, _ vFPS: Int,
-         quality: EncodingQuality = .standard, log: Bool = false) {
+         quality: EncodingQuality = .standard, log: Bool = false, hdr: Bool = false) {
         horizontal = OutputMode(resolution: h, fps: hFPS)
         vertical = OutputMode(resolution: v, fps: vFPS)
         self.quality = quality
         self.log = log
+        self.hdr = hdr
     }
+
+    /// Both 10-bit modes share the capture and encoding path.
+    var tenBit: Bool { log || hdr }
+    var colorTitle: String { log ? "Apple Log 10 bits" : (hdr ? "HDR HLG 10 bits" : "SDR") }
 
     static let hd30 = Self(.hd, 30, .hd, 30)
     static let hd60 = Self(.hd, 60, .hd, 60)
@@ -61,12 +72,14 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     static let uhd60 = Self(.uhd, 60, .uhd, 60)
     static let mixed30 = Self(.uhd, 30, .hd, 30)
     static let mixedPro = Self(.uhd, 60, .hd, 60, quality: .proResLT)
+    /// Both framings in ProRes 422 HQ: about 8 GB per minute for the pair.
+    static let proRes4K = Self(.uhd, 30, .hd, 30, quality: .proResHQ)
     static let economy = Self(.hd, 30, .hd, 30, quality: .eco)
     static let rates = [24, 25, 30, 50, 60]
     // 0.1.0 receipts used integer enum values 0...4, in this order.
     static let legacy: [Self] = [.economy, .hd30, .hd60, .uhd30, .uhd60]
 
-    private enum CodingKeys: String, CodingKey { case horizontal, vertical, quality, log }
+    private enum CodingKeys: String, CodingKey { case horizontal, vertical, quality, log, hdr }
     init(from decoder: Decoder) throws {
         if let n = try? decoder.singleValueContainer().decode(Int.self), Self.legacy.indices.contains(n) {
             self = Self.legacy[n]
@@ -77,12 +90,14 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
         vertical = try box.decode(OutputMode.self, forKey: .vertical)
         quality = try box.decode(EncodingQuality.self, forKey: .quality)
         log = try box.decode(Bool.self, forKey: .log)
+        // Receipts before 0.4 have no HDR key.
+        hdr = try box.decodeIfPresent(Bool.self, forKey: .hdr) ?? false
         guard isExact else {
             throw DecodingError.dataCorruptedError(forKey: .horizontal, in: box, debugDescription: "Cadência inválida.")
         }
     }
 
-    var id: String { "\(horizontal.id)/\(vertical.id)/\(quality.rawValue)/\(log)" }
+    var id: String { "\(horizontal.id)/\(vertical.id)/\(quality.rawValue)/\(log)" + (hdr ? "/hdr" : "") }
     subscript(side: VideoSide) -> OutputMode {
         get { side == .horizontal ? horizontal : vertical }
         set { if side == .horizontal { horizontal = newValue } else { vertical = newValue } }
@@ -90,7 +105,9 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var fps: Int { max(horizontal.fps, vertical.fps) }
     var minimumFPS: Int { min(horizontal.fps, vertical.fps) }
     var isExact: Bool {
+        if log && hdr { return false }
         if quality == .proResLT { return self == .mixedPro }
+        if quality == .proResHQ { return self == .proRes4K }
         return Self.rates.contains(horizontal.fps) && Self.rates.contains(vertical.fps) && fps % minimumFPS == 0
     }
     var isPAL: Bool { fps == 25 || fps == 50 }
@@ -100,17 +117,18 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var totalBitRate: Int { horizontal.bitRate(quality) + vertical.bitRate(quality) }
     var label: String {
         let pair = horizontal == vertical ? horizontal.label : "H \(horizontal.label) / V \(vertical.label)"
-        return pair + (quality == .standard ? "" : " \(quality.title)") + (log ? " Log" : "")
+        return pair + (quality == .standard ? "" : " \(quality.title)") + (log ? " Log" : "") + (hdr ? " HDR" : "")
     }
 
-    static func choices(log: Bool) -> [Self] {
+    static func choices(log: Bool, hdr: Bool = false) -> [Self] {
+        guard !(log && hdr) else { return [] }
         var modes = [Self]()
         for h in Resolution.allCases {
             for v in Resolution.allCases {
                 for a in rates {
                     for b in rates where max(a, b) % min(a, b) == 0 {
-                        for q in EncodingQuality.allCases where q != .proResLT {
-                            modes.append(Self(h, a, v, b, quality: q, log: log))
+                        for q in EncodingQuality.allCases where !q.proRes {
+                            modes.append(Self(h, a, v, b, quality: q, log: log, hdr: hdr))
                         }
                     }
                 }
@@ -130,9 +148,10 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     }
 
     func fits(under ceiling: Self) -> Bool {
-        log == ceiling.log && quality.rawValue <= ceiling.quality.rawValue && VideoSide.allCases.allSatisfy {
-            self[$0].resolution <= ceiling[$0].resolution && self[$0].fps <= ceiling[$0].fps
-        }
+        log == ceiling.log && hdr == ceiling.hdr && quality.rawValue <= ceiling.quality.rawValue &&
+            VideoSide.allCases.allSatisfy {
+                self[$0].resolution <= ceiling[$0].resolution && self[$0].fps <= ceiling[$0].fps
+            }
     }
 
     func bestAvailable(in supported: [Self]) -> Self? {
@@ -142,6 +161,10 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
 
     func nextLower(in supported: [Self]) -> Self? {
         let feasible = supported.filter { $0 != self && $0.fits(under: self) }
+        if quality == .proResHQ {
+            // Same framing and rate in HEVC first, then the safe default.
+            for fallback in [CaptureProfile.mixed30, .hd30] where feasible.contains(fallback) { return fallback }
+        }
         if quality == .proResLT {
             // These profiles have actually run at sustained rates. Avoid
             // retrying a saturated HEVC pair at the same sensor frequency.

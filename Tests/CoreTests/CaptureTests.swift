@@ -21,6 +21,51 @@ final class CaptureTests: XCTestCase {
         XCTAssertFalse(pro.fits(under: .uhd60))
     }
 
+    func testProResHQIsOneExplicit4KProfileWithHEVCFallback() throws {
+        let pro = CaptureProfile.proRes4K
+        XCTAssertTrue(pro.isExact)
+        XCTAssertTrue(pro.quality.proRes)
+        XCTAssertFalse(CaptureProfile(.uhd, 60, .hd, 60, quality: .proResHQ).isExact)
+        XCTAssertFalse(CaptureProfile(.uhd, 30, .hd, 30, quality: .proResHQ, hdr: true).isExact)
+        XCTAssertFalse(CaptureProfile.choices(log: false).contains { $0.quality.proRes })
+        // Apple's 29.97 FPS targets: 884 Mb/s for 4K and 220 Mb/s for 1080p. About 8 GB per minute.
+        XCTAssertEqual(pro.totalBitRate, 1_104_000_000)
+        XCTAssertEqual(Double(pro.totalBitRate) / 8 * 60 / 1e9, 8.28, accuracy: 0.01)
+        XCTAssertGreaterThan(StorageBudget(profile: pro).minimum, 2 * StorageBudget(profile: .mixed30).minimum)
+        XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: JSONEncoder().encode(pro)), pro)
+        XCTAssertEqual(pro.nextLower(in: [pro, .uhd30, .mixed30, .hd30]), .mixed30)
+        XCTAssertEqual(pro.nextLower(in: [pro, .hd30]), .hd30)
+        XCTAssertEqual(pro.label, "H 4K · 30 / V 1080p · 30 ProRes HQ")
+    }
+
+    func testHDRIsItsOwnColourFamilyAndOldReceiptsStaySDR() throws {
+        let hdr = CaptureProfile(.uhd, 30, .hd, 30, hdr: true)
+        XCTAssertTrue(hdr.isExact)
+        XCTAssertTrue(hdr.tenBit)
+        XCTAssertFalse(CaptureProfile.mixed30.tenBit)
+        XCTAssertFalse(CaptureProfile(.uhd, 30, .hd, 30, log: true, hdr: true).isExact)
+        XCTAssertTrue(CaptureProfile.choices(log: true, hdr: true).isEmpty)
+        let family = CaptureProfile.choices(log: false, hdr: true)
+        XCTAssertFalse(family.isEmpty)
+        XCTAssertTrue(family.allSatisfy { $0.hdr && !$0.log && !$0.quality.proRes && $0.isExact })
+        XCTAssertNotEqual(hdr.id, CaptureProfile.mixed30.id)
+        XCTAssertEqual(CaptureProfile.mixed30.id, "2160-30/1080-30/1/false", "SDR ids are unchanged")
+        XCTAssertTrue(hdr.label.hasSuffix(" HDR"))
+        XCTAssertEqual(hdr.colorTitle, "HDR HLG 10 bits")
+        XCTAssertFalse(hdr.fits(under: .uhd60), "No silent fallback from HDR to SDR")
+        XCTAssertFalse(CaptureProfile.mixed30.fits(under: CaptureProfile(.uhd, 60, .uhd, 60, hdr: true)))
+        let lower = try XCTUnwrap(hdr.nextLower(in: family))
+        XCTAssertTrue(lower.hdr && lower < hdr)
+
+        XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: JSONEncoder().encode(hdr)), hdr)
+        // A 0.3 receipt has no "hdr" key.
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(CaptureProfile.mixed30)) as? [String: Any])
+        old.removeValue(forKey: "hdr")
+        let decoded = try JSONDecoder().decode(CaptureProfile.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(decoded, .mixed30)
+        XCTAssertFalse(decoded.hdr)
+    }
+
     func testRealClockOffsetsDoNotRejectSamplesOrReverseDivisorPhase() throws {
         for (rate, actual) in [(50, 49.98310856), (60, 59.9768), (60, 59.998), (60, 60.012)] {
             var source = SensorCadence()

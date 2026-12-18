@@ -466,7 +466,14 @@ private struct OutputSettings: View {
         return caps.profiles + caps.alternateColorProfiles
     }
 
-    private var matching: [CaptureProfile] { choices.filter { $0.log == draft.log && $0.quality == draft.quality } }
+    private var matching: [CaptureProfile] {
+        choices.filter { $0.log == draft.log && $0.hdr == draft.hdr && $0.quality == draft.quality }
+    }
+    /// The fixed ProRes profiles hide the per-framing pickers.
+    private var fixed: Bool { draft.quality.proRes }
+    private var safeDefault: CaptureProfile? {
+        choices.contains(.mixed30) ? .mixed30 : choices.first(where: { !$0.tenBit && $0.quality == .standard })
+    }
 
     private func field(_ side: VideoSide) -> some View {
         let peer: VideoSide = side == .horizontal ? .vertical : .horizontal
@@ -502,7 +509,7 @@ private struct OutputSettings: View {
     }
 
     private var presets: [CaptureProfile] {
-        [30, 50, 60].map { CaptureProfile(.uhd, $0, .hd, $0, quality: draft.quality, log: draft.log) }
+        [30, 50, 60].map { CaptureProfile(.uhd, $0, .hd, $0, quality: draft.quality, log: draft.log, hdr: draft.hdr) }
             .filter { choices.contains($0) }
     }
 
@@ -519,15 +526,22 @@ private struct OutputSettings: View {
                 if video && choices.contains(.mixedPro) {
                     Section {
                         Toggle("60 FPS · vertical ProRes LT", isOn: Binding(get: { draft == .mixedPro }, set: { enabled in
-                            if enabled { draft = .mixedPro }
-                            else if choices.contains(.mixed30) { draft = .mixed30 }
-                            else if let safe = choices.first(where: { !$0.log && $0.quality == .standard }) { draft = safe }
+                            if enabled { draft = .mixedPro } else if let safe = safeDefault { draft = safe }
                         }))
                     } footer: {
                         Text("Horizontal 4K HEVC e vertical 1080p ProRes 422 LT. Cerca de 2 GB/min para o par na app. A cópia para Fotos pode duplicar o espaço. A fonte SDR mantém o detalhe de 8 bits.")
                     }
                 }
-                if video && !presets.isEmpty && draft != .mixedPro {
+                if video && choices.contains(.proRes4K) {
+                    Section {
+                        Toggle("ProRes 422 HQ · 4K", isOn: Binding(get: { draft == .proRes4K }, set: { enabled in
+                            if enabled { draft = .proRes4K } else if let safe = safeDefault { draft = safe }
+                        }))
+                    } footer: {
+                        Text("Horizontal 4K e vertical 1080p em ProRes 422 HQ a 30 FPS. Cerca de 8 GB/min para o par na app e outro tanto na cópia para Fotos. Fonte SDR de 8 bits.")
+                    }
+                }
+                if video && !presets.isEmpty && !fixed {
                     Section("Atalhos · 4K horizontal + 1080p vertical") {
                         HStack(spacing: 10) {
                             ForEach(presets) { p in
@@ -540,14 +554,14 @@ private struct OutputSettings: View {
                         }.buttonStyle(.plain)
                     }
                 }
-                if draft != .mixedPro {
+                if !fixed {
                     field(.horizontal)
                     field(.vertical)
                 }
-                if video && draft == .mixedPro {
+                if video && fixed {
                     Section("Perfil de grande volume") {
-                        LabeledContent("Horizontal", value: "3840 × 2160 · 60 FPS")
-                        LabeledContent("Vertical", value: "1080 × 1920 · 60 FPS")
+                        LabeledContent("Horizontal", value: "3840 × 2160 · \(draft.horizontal.fps) FPS")
+                        LabeledContent("Vertical", value: "1080 × 1920 · \(draft.vertical.fps) FPS")
                         Text("A gravação continua num perfil mais leve se a pressão ou as perdas aumentarem.")
                             .font(.footnote)
                     }
@@ -564,7 +578,7 @@ private struct OutputSettings: View {
                             if choices.contains(p) { draft = p }
                         })) {
                             ForEach(EncodingQuality.allCases.filter { q in
-                                guard q != .proResLT else { return false }
+                                guard !q.proRes else { return false }
                                 var p = draft
                                 p.quality = q
                                 return choices.contains(p)
@@ -574,19 +588,31 @@ private struct OutputSettings: View {
                             var other: CaptureProfile {
                                 var copy = draft
                                 copy.log.toggle()
+                                copy.hdr = false
                                 return copy
                             }
                             Toggle("Apple Log · HEVC 10 bits", isOn: Binding(get: { draft.log }, set: { _ in
                                 if choices.contains(other) { draft = other }
                             })).disabled(!choices.contains(other))
                         }
+                        if model.state.capabilities.hdr {
+                            var other: CaptureProfile {
+                                var copy = draft
+                                copy.hdr.toggle()
+                                copy.log = false
+                                return copy
+                            }
+                            Toggle("Vídeo HDR · HLG 10 bits", isOn: Binding(get: { draft.hdr }, set: { _ in
+                                if choices.contains(other) { draft = other }
+                            })).disabled(!choices.contains(other))
+                        }
                         LabeledContent("Débito total de vídeo", value: String(format: "≈ %.1f Mb/s", Double(draft.totalBitRate) / 1e6))
                     } footer: {
-                        Text("Cada saída usa fotogramas reais. A outra cadência ajusta-se se não for um divisor exato. Eco reduz o débito e a atualização do visor. Alta aumenta o débito em 35%.")
+                        Text("Cada saída usa fotogramas reais. A outra cadência ajusta-se se não for um divisor exato. Eco reduz o débito e a atualização do visor. Alta aumenta o débito em 35%. Vídeo HDR grava HLG em HEVC 10 bits, só com uma câmara.")
                     }
                     Section {
                         Text("Os perfis dependem das câmaras e da pressão do sistema. Em caso de sobrecarga, a gravação continua noutro par de ficheiros, com uma pausa possível.")
-                        if !draft.log && !model.state.capabilities.unstableProfiles.isEmpty {
+                        if !draft.tenBit && !model.state.capabilities.unstableProfiles.isEmpty {
                             Text("Desempenho insuficiente nas medições deste iPhone. Perfis SDR retirados")
                             ForEach(model.state.capabilities.unstableProfiles, id: \.self) { name in
                                 Text(name).font(.footnote).foregroundStyle(Palette.gold)

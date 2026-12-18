@@ -133,6 +133,21 @@ actor SegmentStore {
                     throw RecordingError.storage("Pista de vídeo inválida.")
                 }
                 let size = try await video.load(.naturalSize)
+                if original.profile?.quality == .proResHQ {
+                    let descriptions = try await video.load(.formatDescriptions)
+                    if !descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_AppleProRes422HQ }) {
+                        result.note("O codec ProRes 422 HQ não foi confirmado em \(side.ratio).")
+                    }
+                }
+                if original.profile?.hdr == true {
+                    let descriptions = try await video.load(.formatDescriptions)
+                    let verified = descriptions.contains { description in
+                        guard let curve = CMFormatDescriptionGetExtension(description,
+                                extensionKey: kCMFormatDescriptionExtension_TransferFunction) else { return false }
+                        return CFEqual(curve, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG)
+                    }
+                    if !verified { result.note("Metadados HDR HLG por confirmar em \(side.ratio).") }
+                }
                 if original.profile == .mixedPro {
                     let descriptions = try await video.load(.formatDescriptions)
                     let codec = side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422LT
@@ -155,7 +170,7 @@ actor SegmentStore {
                         result.note("Dimensões inesperadas em \(side.ratio).")
                     }
                 }
-                guard try Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.log == true) else {
+                guard try Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.tenBit == true) else {
                     throw RecordingError.storage("O primeiro fotograma não é legível.")
                 }
                 result.playable.append(side)
@@ -165,7 +180,7 @@ actor SegmentStore {
                     // A fragmented file may have a readable header but a damaged tail.
                     // Locate a frame near the final fragment before offering playback.
                     let start = videoRange.end - CMTime(seconds: 0.25, preferredTimescale: 60_000)
-                    if try !Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.log == true,
+                    if try !Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.tenBit == true,
                                                  from: start) {
                         result.note("Último fragmento de \(side.ratio) por confirmar.")
                     }
