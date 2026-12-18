@@ -34,6 +34,8 @@ struct ViewCrop: Equatable, Sendable {
     var zoom = 1.0
     var center = Point2(0.5, 0.5)  // normalized, lower left
     var roll = 0.0
+    /// Front camera only. Flips the finished output like a mirror.
+    var mirror = false
 
     static func minimum(source: Size2, output: Size2) -> Double {
         guard source.isValid, output.isValid else { return 1 }
@@ -47,8 +49,10 @@ struct ViewCrop: Equatable, Sendable {
         let factor = CropGeometry.clamp(zoom, Self.minimum(source: source, output: output), 4)
         let focus = Point2(center.x * source.width, center.y * source.height)
         if factor >= 1 {
-            return try CropGeometry.plan(source: source, output: output, angle: roll, zoom: factor,
-                                         fullTurn: false, requestedCenter: focus)
+            var plan = try CropGeometry.plan(source: source, output: output, angle: roll, zoom: factor,
+                                             fullTurn: false, requestedCenter: focus)
+            plan.mirrored = mirror
+            return plan
         }
         let scale = max(output.width / source.width, output.height / source.height) * factor
         let half = output.center * (1 / scale)
@@ -58,7 +62,8 @@ struct ViewCrop: Equatable, Sendable {
         let position = Point2(constraint(focus.x, half.x, source.width),
                               constraint(focus.y, half.y, source.height))
         return CropPlan(source: source, output: output, angle: 0, zoom: factor, scale: scale,
-                        center: position, wasClamped: (position - focus).length > 0.25, halfFootprint: half)
+                        center: position, wasClamped: (position - focus).length > 0.25, halfFootprint: half,
+                        mirrored: mirror)
     }
 }
 
@@ -73,7 +78,7 @@ struct FrameAdjustments: Equatable, Sendable {
 
 extension CropPlan {
     var isIdentity: Bool {
-        source == output && angle == 0 && scale == 1 && center == source.center
+        source == output && angle == 0 && scale == 1 && center == source.center && !mirrored
     }
 
     /// Rows of the Metal output-to-source transform in top-left normalized
@@ -81,9 +86,11 @@ extension CropPlan {
     var textureRows: (SIMD4<Float>, SIMD4<Float>) {
         let c = cos(angle), s = sin(angle)
         let x = scale * source.width, y = scale * source.height
-        return (SIMD4(Float(c * output.width / x), Float(-s * output.height / x),
+        // A mirror negates the output x offset before sampling the source.
+        let flip = mirrored ? -1.0 : 1.0
+        return (SIMD4(Float(flip * c * output.width / x), Float(-s * output.height / x),
                       Float(center.x / source.width), zoom < 1 ? 1 : 0),
-                SIMD4(Float(s * output.width / y), Float(c * output.height / y),
+                SIMD4(Float(flip * s * output.width / y), Float(c * output.height / y),
                       Float(1 - center.y / source.height), 0))
     }
 

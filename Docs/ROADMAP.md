@@ -12,6 +12,8 @@
 | Audio | Shared microphone, music mixing, selectable inputs, wind and optional voice processing | The synthetic mixing control was inconclusive. Listen with Apple Music and Spotify, USB-C and both Bluetooth routes |
 | Resilience | Storage margins, thermal fallback, partial file recovery and uncertain-save handling | Simulator add-only and denied delivery passed. Verify actual Photos visibility, interruptions and low storage on an iPhone |
 | Interface | Portrait stack, landscape split, PiP, focus, crop, level, zebra, histogram and meter | Gestures, readability and accessibility on a real phone |
+| Takes and projects (unreleased, statically reviewed) | Projects, scenes, numbered takes, favorites, post-take review with shared trim, delete, share and save | Compile in Xcode, run the Core tests, then check dual playback sync, passthrough trim boundaries, Photos copies and deletion on an iPhone |
+| Manual controls (unreleased, statically reviewed) | Tint, reset all, torch, front-camera mirror in saved files, held clipping warning, layout switch while recording | Mirror direction in H and V files, torch under heat, tint range and clip warning against a loud source |
 
 ## Next device gates
 

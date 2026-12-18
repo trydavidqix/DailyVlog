@@ -34,17 +34,20 @@ public struct CropPlan: Sendable {
     public let center: Point2
     public let wasClamped: Bool
     public let halfFootprint: Point2
+    /// Horizontal flip applied after crop and roll, in output space only.
+    public var mirrored = false
     public var sourceDetail: Size2 { Size2(output.width / scale, output.height / scale) }
     public var upscales: Bool { scale > 1.01 }
 
     public func sourceToOutput(_ p: Point2) -> Point2 {
         let d = p - center
         let c = cos(angle), s = sin(angle)
-        return Point2((c * d.x - s * d.y) * scale + output.width / 2,
-                      (s * d.x + c * d.y) * scale + output.height / 2)
+        let x = (c * d.x - s * d.y) * scale + output.width / 2
+        return Point2(mirrored ? output.width - x : x, (s * d.x + c * d.y) * scale + output.height / 2)
     }
     public func outputToSource(_ p: Point2) -> Point2 {
-        let d = (p - output.center) * (1 / scale)
+        let q = mirrored ? Point2(output.width - p.x, p.y) : p
+        let d = (q - output.center) * (1 / scale)
         let c = cos(angle), s = sin(angle)
         return Point2(c * d.x + s * d.y, -s * d.x + c * d.y) + center
     }

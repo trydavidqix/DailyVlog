@@ -238,6 +238,22 @@ actor SegmentStore {
         return true
     }
 
+    /// Removes both MOVs and the receipt of one part. Copies already in Photos stay there.
+    /// Movies go first: a receipt without media is reindexed as missing, never the reverse.
+    func delete(_ id: SegmentKey, in folder: URL = SegmentFiles.directory) throws {
+        let fm = FileManager.default
+        var failure: Error?
+        for side in VideoSide.allCases {
+            let url = folder.appendingPathComponent(id.videoName(side))
+            if fm.fileExists(atPath: url.path) {
+                do { try fm.removeItem(at: url) } catch { failure = error }
+            }
+        }
+        if let failure { throw failure }
+        let receipt = SegmentFiles.receipt(id, in: folder)
+        if fm.fileExists(atPath: receipt.path) { try fm.removeItem(at: receipt) }
+    }
+
     func setPhotoState(id: SegmentKey, side: VideoSide, state: PhotoState) throws -> Segment {
         var copy = try JSONDecoder().decode(Segment.self, from: Data(contentsOf: SegmentFiles.receipt(id)))
         guard copy.id == id, copy.playable.contains(side) else {
@@ -333,7 +349,16 @@ final class MediaLibrary: ObservableObject {
         busy = true
         defer { busy = false }
         stills = await StillStore.shared.files()
-        do { segments = try await SegmentStore.shared.load() }
+        do {
+            segments = try await SegmentStore.shared.load()
+            // Takes that ended without files keep no entry. Scenes stay removable.
+            let present = Set(segments.map(\.id.take))
+            ProjectStore.shared.change { book in
+                for key in book.takes.keys {
+                    if let take = UUID(uuidString: key), !present.contains(take) { book.remove(take: take) }
+                }
+            }
+        }
         catch { message = "Não foi possível ler a biblioteca. \(error.localizedDescription)" }
     }
 
@@ -370,6 +395,52 @@ final class MediaLibrary: ObservableObject {
             try? await update(id, side: side, state: copied ? .uncertain : .local)
             message = copied ? "Confirma em Fotos antes de repetires a exportação." :
                 "Não foi possível guardar em Fotos. O original continua na app."
+        }
+    }
+
+    /// True when some playable side of these takes has no confirmed Photos copy.
+    func unsaved(takes: Set<UUID>) -> Bool {
+        segments.contains { segment in
+            takes.contains(segment.id.take) && segment.playable.contains { segment.exported[$0] != .saved }
+        }
+    }
+
+    /// Deletes every part of the given takes from the app. Photos copies are kept.
+    @discardableResult
+    func delete(takes: Set<UUID>) async -> Bool {
+        guard !busy, !takes.isEmpty else { return false }
+        busy = true
+        defer { busy = false }
+        var failed = 0
+        for segment in segments where takes.contains(segment.id.take) {
+            do { try await SegmentStore.shared.delete(segment.id) } catch { failed += 1 }
+        }
+        do { segments = try await SegmentStore.shared.load() } catch {}
+        let remaining = Set(segments.map(\.id.take))
+        ProjectStore.shared.change { book in
+            for take in takes where !remaining.contains(take) { book.remove(take: take) }
+        }
+        if failed > 0 {
+            message = "Não foi possível apagar \(failed) ficheiro(s). Tenta novamente."
+            return false
+        }
+        message = takes.count == 1 ? "Take apagado da app." : "\(takes.count) takes apagados da app."
+        return true
+    }
+
+    /// Saves one already prepared file, such as a trim, to Photos.
+    func save(copy url: URL, created: Date) async -> Bool {
+        await PhotoDelivery.requestOnce()
+        guard PhotoDelivery.allowed else {
+            message = "Autoriza a adição a Fotos ou usa Partilhar."
+            return false
+        }
+        do {
+            try await PhotoDelivery.save([url], type: .video, created: created)
+            return true
+        } catch {
+            message = "Não foi possível guardar em Fotos. \(error.localizedDescription)"
+            return false
         }
     }
 

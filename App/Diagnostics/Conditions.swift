@@ -24,6 +24,8 @@ struct Conditions {
     var iso: Float = 0
     var shutter: Double = 0
     var kelvin: Float = 0
+    var tint: Float = 0
+    var torch = false
     var load: LoadLevel { max(system, camera) }
 
     var caption: String {

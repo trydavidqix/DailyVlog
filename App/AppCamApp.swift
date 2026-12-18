@@ -38,6 +38,16 @@ final class CameraModel: ObservableObject {
     @Published var zebra = false
     @Published var inset = false
     @Published var swapInset = false
+    @Published var review: ReviewTarget?
+    @Published var reviewAfterTake = UserDefaults.standard.object(forKey: "reviewAfterTake") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(reviewAfterTake, forKey: "reviewAfterTake") }
+    }
+    struct ReviewTarget: Identifiable { let id: UUID }
+    /// Settings sheets on the camera screen. SwiftUI shows one sheet at a time,
+    /// so a review is skipped rather than left pending with the camera stopped.
+    var otherSheetOpen = false
+    /// Away from the camera: the session is suspended while a sheet plays files.
+    private var away: Bool { libraryOpen || review != nil }
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
     private(set) var engine: CaptureEngine?
@@ -57,21 +67,24 @@ final class CameraModel: ObservableObject {
     }
 
     private func receive(_ value: CameraState) {
+        if let take = value.take, take != state.take { ProjectStore.shared.begin(take: take) }
+        let previous = state.finishedTake
         state = value
-        UIApplication.shared.isIdleTimerDisabled = active && !libraryOpen && value.phase.isBusy
+        if let finished = value.finishedTake, finished != previous, reviewAfterTake, active { openReview(finished) }
+        UIApplication.shared.isIdleTimerDisabled = active && !away && value.phase.isBusy
         if value.phase.isBusy { requestBackgroundTime() }
         else { endBackgroundTask() }
     }
 
     func resume() {
         active = true
-        guard engine != nil, !requesting, !libraryOpen else { return }
+        guard engine != nil, !requesting, !away else { return }
         requesting = true
         Task {
             defer { requesting = false }
             let camera = await Self.permission(.video)
             let microphone = camera ? await Self.permission(.audio) : false
-            guard active, !libraryOpen else { return }
+            guard active, !away else { return }
             permissionDenied = !camera
             guard !permissionDenied else {
                 state.phase = .failed
@@ -79,7 +92,7 @@ final class CameraModel: ObservableObject {
                 return
             }
             await PhotoDelivery.requestOnce()
-            guard active, !libraryOpen else { return }
+            guard active, !away else { return }
             if !microphone { state.message = "Ativa o microfone nas Definições para usar o modo Vídeo." }
             engine?.activate()
         }
@@ -122,8 +135,35 @@ final class CameraModel: ObservableObject {
         }
     }
 
+    func openReview(_ take: UUID) {
+        guard !state.phase.isBusy, state.phase != .configuring, !away, !otherSheetOpen, !infoOpen,
+              let engine else { return }
+        engine.suspend { [weak self] in
+            guard let self else { return }
+            guard self.active, !self.libraryOpen, !self.otherSheetOpen, !self.infoOpen else {
+                if self.active { self.resume() }
+                return
+            }
+            self.review = ReviewTarget(id: take)
+        }
+    }
+
     func libraryDismissed() {
         if active { resume() }
+    }
+
+    /// Stacked views, then landscape-main inset, then portrait-main inset.
+    /// Available while recording: only the on-screen layout changes.
+    func cycleLayout() {
+        if !inset {
+            inset = true
+            swapInset = false
+        } else if !swapInset {
+            swapInset = true
+        } else {
+            inset = false
+            swapInset = false
+        }
     }
 
     func toggleRecording() {

@@ -97,6 +97,11 @@ struct CameraState {
     var videoReady = false
     var audioReady = false
     var audioLevel: Float = 0
+    var audioClipped = false
+    /// The take being recorded. Stable across profile parts.
+    var take: UUID?
+    /// Set once a take is checked and on disk, for the review sheet.
+    var finishedTake: UUID?
 
     var canStart: Bool {
         guard phase == .ready, videoReady, conditions.load < .critical else { return false }

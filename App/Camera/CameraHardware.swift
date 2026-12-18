@@ -46,6 +46,7 @@ struct CameraCapabilities {
     var iso: ClosedRange<Float>?
     var shutter: ClosedRange<Double>?
     var manualWhiteBalance = false
+    var torch = false
     var manualFocus = false
     var tapFocus = false
     var standard = false
@@ -72,6 +73,10 @@ struct Controls {
     var iso: Float?
     var shutter: Double?
     var kelvin: Float?
+    /// Green-magenta shift, in AVFoundation tint units.
+    var tint: Float?
+    var torch = false
+    var mirrorFront = false
 }
 
 private struct FormatKey: Hashable {
@@ -357,6 +362,7 @@ final class CameraHardware {
             }
         }
         caps.manualWhiteBalance = primary.isLockingWhiteBalanceWithCustomDeviceGainsSupported
+        caps.torch = primary.hasTorch && primary.isTorchModeSupported(.on)
         return (profile, caps, conditions(refreshDisk: true))
     }
 
@@ -517,8 +523,11 @@ final class CameraHardware {
         for (index, input) in inputs.enumerated() {
             let camera = input.device
             if session is AVCaptureMultiCamSession { input.videoMinFrameDurationOverride = .invalid }
+            // The secondary keeps neutral controls, but never switches off a shared torch.
+            var neutral = Controls()
+            neutral.torch = controls.torch
             try tune(camera, format: formats[index], profile: profile,
-                     controls: index == 0 ? controls : Controls())
+                     controls: index == 0 ? controls : neutral)
             if session is AVCaptureMultiCamSession {
                 input.videoMinFrameDurationOverride = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
             }
@@ -576,8 +585,11 @@ final class CameraHardware {
             let gains = camera.deviceWhiteBalanceGains
             let maxGain = camera.maxWhiteBalanceGain
             if [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy({ $0 >= 1 && $0 <= maxGain }) {
-                reading.kelvin = camera.temperatureAndTintValues(for: gains).temperature
+                let values = camera.temperatureAndTintValues(for: gains)
+                reading.kelvin = values.temperature
+                reading.tint = values.tint
             }
+            reading.torch = camera.hasTorch && camera.isTorchActive
         }
         if audioActive {
             let sound = AVAudioSession.sharedInstance()
@@ -623,8 +635,13 @@ final class CameraHardware {
             camera.setExposureTargetBias(min(max(settings.exposure, camera.minExposureTargetBias),
                                              camera.maxExposureTargetBias), completionHandler: nil)
         }
-        if let k = settings.kelvin, camera.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
-            let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: min(9_000, max(2_500, k)), tint: 0)
+        if settings.kelvin != nil || settings.tint != nil, camera.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+            // Keep the automatic value for whichever axis the user did not set.
+            let current = camera.temperatureAndTintValues(for: camera.deviceWhiteBalanceGains)
+            let k = settings.kelvin ?? (current.temperature.isFinite ? current.temperature : 5_500)
+            let t = settings.tint ?? (current.tint.isFinite ? current.tint : 0)
+            let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: min(9_000, max(2_500, k)),
+                                                                             tint: min(150, max(-150, t)))
             var gains = camera.deviceWhiteBalanceGains(for: values)
             let high = camera.maxWhiteBalanceGain
             func clamp(_ value: Float) -> Float { value.isFinite ? min(high, max(1, value)) : 1 }
@@ -634,6 +651,14 @@ final class CameraHardware {
             camera.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
         } else if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
             camera.whiteBalanceMode = .continuousAutoWhiteBalance
+        }
+        if camera.hasTorch {
+            // The torch can become unavailable under heat. Never force it on then.
+            if settings.torch && camera.isTorchAvailable && camera.isTorchModeSupported(.on) {
+                if camera.torchMode != .on { camera.torchMode = .on }
+            } else if camera.isTorchModeSupported(.off), camera.torchMode != .off {
+                camera.torchMode = .off
+            }
         }
     }
 

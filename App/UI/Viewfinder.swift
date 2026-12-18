@@ -207,16 +207,21 @@ struct SoundColumn: View {
                 }
             }
             .frame(width: 19, alignment: .center)
-            Text(state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dB" : "—")
+            Text(state.audioClipped ? "SAT" : (state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dB" : "—"))
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
+                .foregroundStyle(state.audioClipped ? Palette.recording : Color.white)
         }
         .font(.caption2.weight(.semibold))
         .padding(.vertical, 12).frame(maxWidth: 62, maxHeight: 192)
         .background(Palette.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 17))
-        .overlay { RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.14)) }
+        .overlay {
+            RoundedRectangle(cornerRadius: 17)
+                .stroke(state.audioClipped ? Palette.recording : .white.opacity(0.14), lineWidth: state.audioClipped ? 2 : 1)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Pico do microfone")
-        .accessibilityValue(state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dBFS" : "Sem áudio")
+        .accessibilityValue(state.audioClipped ? "Saturação" :
+            (state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dBFS" : "Sem áudio"))
     }
 }
 
@@ -256,16 +261,18 @@ struct Meter: View {
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: state.audioReady ? "mic.fill" : "mic.slash")
-                .font(.caption).foregroundStyle(state.audioReady ? Palette.mint : Palette.gold)
+                .font(.caption).foregroundStyle(state.audioClipped ? Palette.recording :
+                    (state.audioReady ? Palette.mint : Palette.gold))
             GeometryReader { proxy in
                 Capsule().fill(.white.opacity(0.13))
-                Capsule().fill(state.audioLevel > 0.94 ? Palette.recording : Palette.mint)
+                Capsule().fill(state.audioClipped || state.audioLevel > 0.94 ? Palette.recording : Palette.mint)
                     .frame(width: proxy.size.width * CGFloat(state.audioReady ? state.audioLevel : 0))
             }.frame(height: 4)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Pico do microfone")
-        .accessibilityValue(state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dBFS" : "Sem áudio")
+        .accessibilityValue(state.audioClipped ? "Saturação" :
+            (state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dBFS" : "Sem áudio"))
     }
 }
 
@@ -327,6 +334,12 @@ struct CameraAdjustments: View {
                             set: { model.engine?.assist(level: $0) }))
                     }
                     Toggle("Imagem sobre imagem", isOn: $model.inset)
+                    Toggle("Rever o take ao terminar", isOn: $model.reviewAfterTake)
+                    if model.state.route.primary == .front || model.state.route.secondary == .front {
+                        Toggle("Espelhar câmara frontal", isOn: Binding(get: { controls.mirrorFront },
+                            set: { model.engine?.assist(mirror: $0) }))
+                            .disabled(model.state.phase != .ready)
+                    }
                 }
                 Section {
                     Toggle("Seguir pessoa", isOn: Binding(get: { model.state.followEnabled },
@@ -442,9 +455,14 @@ struct CameraAdjustments: View {
                         adjustment("Temperatura", String(format: "%.0f K", k))
                         Slider(value: Binding(get: { k }, set: { model.engine?.adjust(kelvin: $0) }),
                                in: Float(2500)...Float(9000), step: 50).accessibilityLabel("Temperatura de cor")
-                        Button(controls.kelvin == nil ? "Automático ✓" : "Repor automático") {
+                        let tint = min(150, max(-150, controls.tint ?? data.tint))
+                        adjustment("Tint", String(format: "%+.0f", tint))
+                        Slider(value: Binding(get: { tint }, set: { model.engine?.adjust(tint: $0) }),
+                               in: Float(-150)...Float(150), step: 1).accessibilityLabel("Tint verde-magenta")
+                        let automatic = controls.kelvin == nil && controls.tint == nil
+                        Button(automatic ? "Automático ✓" : "Repor automático") {
                             model.engine?.adjust(autoWhite: true)
-                        }.disabled(controls.kelvin == nil)
+                        }.disabled(automatic)
                     }
                 }
                 Section("Estado") {
@@ -465,9 +483,10 @@ struct CameraAdjustments: View {
                     }
                 }
                 Button("Informações e licenças") { model.infoOpen = true }
-                Button("Repor os ajustes da objetiva") {
+                Button("Redefinir tudo") {
                     model.engine?.adjust(zoom: 1, exposure: 0, autofocus: true, point: Point2(0.5, 0.5),
-                                         autoExposure: true, autoWhite: true)
+                                         torch: false, autoExposure: true, autoWhite: true)
+                    for side in VideoSide.allCases { model.engine?.reframe(side, zoom: 1) }
                 }
             }
             .navigationTitle("Ajustes")

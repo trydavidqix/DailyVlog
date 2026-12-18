@@ -54,9 +54,13 @@ final class ImageRenderer: @unchecked Sendable {
     }
     func transform(_ image: CIImage, plan: CropPlan) -> CIImage {
         let c = cos(plan.angle), s = sin(plan.angle), z = plan.scale
-        let transform = CGAffineTransform(a: z*c, b: z*s, c: -z*s, d: z*c,
+        var transform = CGAffineTransform(a: z*c, b: z*s, c: -z*s, d: z*c,
             tx: plan.output.width/2-z*(c*plan.center.x-s*plan.center.y),
             ty: plan.output.height/2-z*(s*plan.center.x+c*plan.center.y))
+        if plan.mirrored {
+            // Same flip as CropPlan.sourceToOutput: x becomes width - x.
+            transform = transform.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: plan.output.width, ty: 0))
+        }
         // Extend edge texels only for the resampling filter footprint. Geometry
         // still constrains the entire output to the real sensor image.
         let bounds = CGRect(x: 0, y: 0, width: plan.output.width, height: plan.output.height)

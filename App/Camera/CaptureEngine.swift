@@ -41,6 +41,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     private var videoProfile = CaptureProfile.mixed30
     private var pendingStill = false
     private var lastMeterAt = -1.0
+    private var clipUntil = -1.0
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var pendingPoll = false
@@ -123,7 +124,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                     state.framing.horizontal = ViewCrop()
                     let old = state.controls
                     state.controls = Controls(stabilize: old.stabilize, audioPreference: old.audioPreference,
-                                              voiceEnhancement: old.voiceEnhancement, windReduction: old.windReduction)
+                                              voiceEnhancement: old.voiceEnhancement, windReduction: old.windReduction,
+                                              mirrorFront: old.mirrorFront)
                 }
                 if (route.secondary ?? route.primary) != (previous.secondary ?? previous.primary) {
                     state.framing.vertical = ViewCrop()
@@ -155,9 +157,11 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     }
 
     func assist(follow: Bool? = nil, horizon: Bool? = nil, level: Bool? = nil,
-                histogram: Bool? = nil) {
+                histogram: Bool? = nil, mirror: Bool? = nil) {
         samples.async { [self] in
             guard state.phase.takesInput else { return }
+            // A mirror change mid-take would flip one file halfway through.
+            if let mirror, state.phase == .ready { state.controls.mirrorFront = mirror }
             if let follow {
                 state.followEnabled = follow
                 clearTargets(smooth: true)
@@ -228,8 +232,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
 
     func adjust(zoom: Double? = nil, exposure: Float? = nil, focus: Float? = nil,
                 autofocus: Bool = false, point: Point2? = nil, secondary: Bool = false,
-                iso: Float? = nil, shutter: Double? = nil, kelvin: Float? = nil,
-                autoExposure: Bool = false, autoWhite: Bool = false) {
+                iso: Float? = nil, shutter: Double? = nil, kelvin: Float? = nil, tint: Float? = nil,
+                torch: Bool? = nil, autoExposure: Bool = false, autoWhite: Bool = false) {
         samples.async { [self] in
             guard state.phase.takesInput else { return }
             let caps = state.capabilities
@@ -251,8 +255,13 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 state.controls.iso = min(max(i.lowerBound, value), i.upperBound)
                 state.controls.shutter = min(max(t.lowerBound, seconds), t.upperBound)
             }
-            if autoWhite { state.controls.kelvin = nil }
+            if autoWhite {
+                state.controls.kelvin = nil
+                state.controls.tint = nil
+            }
             if let kelvin, kelvin.isFinite, caps.manualWhiteBalance { state.controls.kelvin = min(9_000, max(2_500, kelvin)) }
+            if let tint, tint.isFinite, caps.manualWhiteBalance { state.controls.tint = min(150, max(-150, tint)) }
+            if let torch { state.controls.torch = torch && caps.torch }
             hardware.adjust(state.controls, focusPoint: point, secondary: secondary) { [weak self] message in
                 self?.samples.async { [weak self] in
                     self?.state.message = message
@@ -270,6 +279,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             pausedForLifecycle = false
             receipts.removeAll()
             take = TakeSequence(orientation: state.conditions.rotation)
+            state.take = take?.key.take
+            state.finishedTake = nil
             state.message = nil
             state.elapsed = 0
             state.losses = 0
@@ -333,6 +344,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         matcher = FrameMatcher()
         lastPreviewAt = -1
         state.audioLevel = 0
+        state.audioClipped = false
+        clipUntil = -1
         generation += 1
         state.phase = take == nil ? .configuring : .adapting
         state.sourceSize = nil
@@ -374,7 +387,11 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                     if let seconds = state.controls.shutter, let range = setup.1.shutter {
                         state.controls.shutter = min(range.upperBound, max(range.lowerBound, seconds))
                     } else { state.controls.shutter = nil; state.controls.iso = nil }
-                    if !setup.1.manualWhiteBalance { state.controls.kelvin = nil }
+                    if !setup.1.manualWhiteBalance {
+                        state.controls.kelvin = nil
+                        state.controls.tint = nil
+                    }
+                    if !setup.1.torch { state.controls.torch = false }
                     state.capabilities = setup.1
                     state.conditions = setup.2
                     state.controls.zoom = min(max(state.controls.zoom, setup.1.zoom.lowerBound), setup.1.zoom.upperBound)
@@ -493,6 +510,9 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                     lastMeterAt = lastMicAt
                     let db = AudioMeter.decibels(sampleBuffer) ?? connection.audioChannels.first?.averagePowerLevel ?? -80
                     state.audioLevel = db.isFinite ? max(0, min(1, (db + 60) / 60)) : 0
+                    // Hold a clip warning long enough to be seen on a fast meter.
+                    if db.isFinite && db >= -1 { clipUntil = lastMicAt + 1.5 }
+                    state.audioClipped = lastMicAt < clipUntil
                 }
                 if state.phase == .arming, !waitingForRotation, recorder == nil, let take {
                     let directory = try trial?.prepare() ?? SegmentFiles.prepare(profile: state.profile)
@@ -615,11 +635,15 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             state.activeTargets[key] = followers[key]?.target
             let lens = key == .horizontal ? state.route.primary : state.route.secondary
             let angle = lens == .front ? -roll.correction : roll.correction
+            // The flip follows the crop and roll, so leveling stays correct.
+            let mirror = lens == .front && state.controls.mirrorFront
             pair.adjustments[key].center = position
             pair.adjustments[key].roll = angle
+            pair.adjustments[key].mirror = mirror
             if single {
                 pair.adjustments.vertical.center = position
                 pair.adjustments.vertical.roll = angle
+                pair.adjustments.vertical.mirror = mirror
             }
         }
 
@@ -769,7 +793,9 @@ private extension CaptureEngine {
     func summarize() {
         guard !summarizing else { return }
         summarizing = true
+        let finished = take?.key.take
         take = nil
+        state.take = nil
         state.phase = .checking
         publish()
         let closed = receipts
@@ -827,8 +853,10 @@ private extension CaptureEngine {
                 let warning = losses > 0 || discontinuities ? " Há perdas ou interrupções. Confere a biblioteca." : ""
                 message = title + warning + (problem.map { " " + $0 } ?? "")
             }
+            let reviewable = closed.isEmpty ? nil : finished
             samples.async { [self] in
                 summarizing = false
+                state.finishedTake = reviewable
                 state.message = terminalError.map { "\($0) \(message)" } ?? message
                 terminalError = nil
                 state.elapsed = 0

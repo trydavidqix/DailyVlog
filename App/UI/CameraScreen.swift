@@ -34,6 +34,7 @@ extension TimeInterval {
 @MainActor
 struct CameraScreen: View {
     @StateObject private var model = CameraModel()
+    @ObservedObject private var projects = ProjectStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var tuning = false
@@ -69,6 +70,7 @@ struct CameraScreen: View {
         .sheet(isPresented: $tuning) { CameraAdjustments(model: model, close: { tuning = false }) }
         .sheet(isPresented: $qualityOpen) { OutputSettings(model: model) }
         .onAppear { if scenePhase == .active { model.resume() } }
+        .onChange(of: tuning || qualityOpen) { _, open in model.otherSheetOpen = open }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active: model.resume()
@@ -77,6 +79,17 @@ struct CameraScreen: View {
             }
         }
         .sheet(isPresented: $model.libraryOpen, onDismiss: model.libraryDismissed) { LibraryScreen() }
+        .sheet(item: $model.review, onDismiss: model.libraryDismissed) { target in TakeReviewSheet(take: target.id) }
+    }
+
+    /// "Projeto / Sessão · Take 004" while recording, otherwise the next take.
+    private var takeTitle: String {
+        let book = projects.book
+        if let take = state.take, let entry = book.entry(take) {
+            return "\(book.activeTitle) · \(ProjectBook.takeLabel(entry.number))"
+        }
+        let next = book.scene(book.activeScene)?.nextTake ?? 1
+        return "\(book.activeTitle) · \(ProjectBook.takeLabel(next))"
     }
 
     private var header: some View {
@@ -95,9 +108,11 @@ struct CameraScreen: View {
                     }
                     Text(state.profile.label).font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit().foregroundStyle(Palette.secondary)
+                    Text(takeTitle).font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(state.take == nil ? Palette.secondary : Palette.recording)
                 }.frame(minHeight: 44)
             }.disabled(state.phase != .ready)
-                .accessibilityLabel("Configurar as saídas. \(state.profile.label)")
+                .accessibilityLabel("Configurar as saídas. \(state.profile.label). \(takeTitle)")
             Spacer(minLength: 2)
             Button { model.openLibrary() } label: {
                 Image(systemName: "folder").font(.title3).frame(width: 44, height: 44)
@@ -155,6 +170,20 @@ struct CameraScreen: View {
                     .frame(width: 39, height: 42)
             }.disabled(!state.phase.takesInput || state.conditions.load >= .serious)
                 .accessibilityLabel(state.followEnabled ? "Parar seguimento" : "Selecionar uma pessoa")
+            if state.capabilities.torch {
+                Button { model.engine?.adjust(torch: !state.controls.torch) } label: {
+                    Image(systemName: state.controls.torch ? "flashlight.on.fill" : "flashlight.off.fill")
+                        .foregroundStyle(state.controls.torch ? Palette.gold : Color.white)
+                        .frame(width: 39, height: 42)
+                }.disabled(!state.phase.takesInput)
+                    .accessibilityLabel("Lanterna")
+                    .accessibilityValue(state.controls.torch ? "Ligada" : "Desligada")
+            }
+            Button { model.cycleLayout() } label: {
+                Image(systemName: model.inset ? "rectangle.inset.bottomright.filled" : "rectangle.split.1x2")
+                    .foregroundStyle(model.inset ? Palette.gold : Color.white)
+                    .frame(width: 39, height: 42)
+            }.accessibilityLabel("Trocar a disposição dos visores")
             Spacer(minLength: 0)
             if !state.route.isMulti && state.route.primary != .front {
                 HStack(spacing: 1) {

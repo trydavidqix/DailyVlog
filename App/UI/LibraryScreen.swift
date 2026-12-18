@@ -12,9 +12,17 @@ private struct MovieSelection: Identifiable {
 @MainActor
 struct LibraryScreen: View {
     @StateObject private var library = MediaLibrary()
+    @ObservedObject private var projects = ProjectStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var playback: MovieSelection?
     @State private var confirm: MovieSelection?
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var favoritesOnly = false
+    @State private var review: ReviewTarget?
+    @State private var confirmDelete = false
+
+    private struct ReviewTarget: Identifiable { let id: UUID }
 
     var body: some View {
         NavigationStack {
@@ -48,10 +56,14 @@ struct LibraryScreen: View {
                             let parts = library.segments.filter { $0.id.take == take }
                                 .sorted { $0.id.number < $1.id.number }
                             Section {
-                                ForEach(parts) { item in
-                                    segmentRow(item)
-                                        .listRowBackground(Palette.panel)
-                                        .padding(.vertical, 6)
+                                takeHeader(take, parts: parts)
+                                    .listRowBackground(Palette.panel)
+                                if !selecting {
+                                    ForEach(parts) { item in
+                                        segmentRow(item)
+                                            .listRowBackground(Palette.panel)
+                                            .padding(.vertical, 6)
+                                    }
                                 }
                             } header: {
                                 if let first = parts.first {
@@ -68,11 +80,51 @@ struct LibraryScreen: View {
                     .background(Palette.base)
                 }
             }
-            .navigationTitle("Biblioteca")
+            .navigationTitle(projects.book.activeTitle)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Concluído") { dismiss() }.disabled(library.busy)
                 }
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink { ProjectsScreen() } label: { Label("Projetos", systemImage: "folder") }
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button { favoritesOnly.toggle() } label: {
+                        Image(systemName: favoritesOnly ? "star.fill" : "star")
+                    }.accessibilityLabel(favoritesOnly ? "Mostrar todos" : "Só favoritos")
+                    Spacer()
+                    if selecting {
+                        Button {
+                            let all = selected.allSatisfy { projects.book.entry($0)?.favorite == true }
+                            projects.change { book in for take in selected { book.setFavorite(take, !all) } }
+                        } label: { Image(systemName: "star.leadinghalf.filled") }
+                            .disabled(selected.isEmpty).accessibilityLabel("Alternar favoritos")
+                        Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
+                            .disabled(selected.isEmpty || library.busy).accessibilityLabel("Apagar selecionados")
+                    }
+                    Button(selecting ? "Concluir" : "Selecionar") {
+                        selecting.toggle()
+                        selected.removeAll()
+                    }.disabled(library.segments.isEmpty)
+                }
+            }
+            .sheet(item: $review) { target in TakeReview(take: target.id, library: library) }
+            .confirmationDialog(selected.count == 1 ? "Apagar 1 take da app?" : "Apagar \(selected.count) takes da app?",
+                                isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Apagar", role: .destructive) {
+                    let chosen = selected
+                    Task {
+                        await library.delete(takes: chosen)
+                        selected.removeAll()
+                        selecting = false
+                    }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text(library.unsaved(takes: selected) ?
+                     "Há vídeos selecionados que não estão em Fotos. Serão apagados definitivamente." :
+                     "Os vídeos H e V e os recibos são removidos. As cópias já em Fotos mantêm-se.")
             }
             .task { await library.reload() }
             .interactiveDismissDisabled(library.busy)
@@ -94,9 +146,58 @@ struct LibraryScreen: View {
         .preferredColorScheme(.dark)
     }
 
+    /// Active scene first, then the rest by recording time. Older takes have no entry.
     private var orderedTakes: [UUID] {
         var seen = Set<UUID>()
-        return library.segments.compactMap { seen.insert($0.id.take).inserted ? $0.id.take : nil }
+        let book = projects.book
+        let takes = library.segments.sorted { $0.created > $1.created }
+            .compactMap { seen.insert($0.id.take).inserted ? $0.id.take : nil }
+            .filter { !favoritesOnly || book.entry($0)?.favorite == true }
+        let active = takes.filter { book.entry($0)?.scene == book.activeScene }
+            .sorted { (book.entry($0)?.number ?? 0) > (book.entry($1)?.number ?? 0) }
+        return active + takes.filter { book.entry($0)?.scene != book.activeScene }
+    }
+
+    private func takeHeader(_ take: UUID, parts: [Segment]) -> some View {
+        let entry = projects.book.entry(take)
+        let total = parts.reduce(0) { $0 + $1.duration }
+        return HStack(spacing: 12) {
+            if selecting {
+                Image(systemName: selected.contains(take) ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).foregroundStyle(selected.contains(take) ? Palette.mint : Palette.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.map { ProjectBook.takeLabel($0.number) } ?? "Take anterior").font(.headline)
+                Text(entry.flatMap { e in
+                        projects.book.project(of: e.scene).flatMap { p in
+                            projects.book.scene(e.scene).map { "\(p.name) / \($0.name)" } }
+                     } ?? "Sem projeto")
+                    .font(.caption).foregroundStyle(Palette.secondary)
+            }
+            Spacer()
+            Text(total.clockText).font(.subheadline.monospacedDigit())
+            if entry != nil {
+                Button {
+                    projects.change { $0.setFavorite(take, !(entry?.favorite ?? false)) }
+                } label: {
+                    Image(systemName: entry?.favorite == true ? "star.fill" : "star")
+                        .foregroundStyle(entry?.favorite == true ? Palette.gold : Palette.secondary)
+                        .frame(width: 40, height: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(entry?.favorite == true ? "Remover dos favoritos" : "Marcar como favorito")
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if selecting {
+                if selected.contains(take) { selected.remove(take) } else { selected.insert(take) }
+            } else {
+                review = ReviewTarget(id: take)
+            }
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(selecting ? "Seleciona o take" : "Abre a revisão do take")
     }
 
     private func segmentRow(_ segment: Segment) -> some View {
