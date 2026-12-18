@@ -17,24 +17,33 @@ struct Viewfinder: View {
             if let renderer = model.renderer {
                 MetalPreview(feed: model.feed, renderer: renderer, side: side,
                              refreshRate: state.previewRate,
-                             zoom: { model.state.controls.zoom },
+                             zebra: model.zebra && state.conditions.load < .serious,
+                             zoom: { model.state.framing[side].zoom },
                              tap: { point, device in
                                  let second = state.route.isMulti && side == .vertical
-                                 guard state.phase.takesInput, state.capabilities.tapFocus || second else { return }
+                                 guard state.phase.takesInput else { return }
+                                 if state.followEnabled {
+                                     model.engine?.follow(at: point, side: side)
+                                     return
+                                 }
+                                 guard second ? state.capabilities.tapSecondary : state.capabilities.tapFocus else { return }
                                  lastTap += 1
                                  marker = point
                                  model.engine?.adjust(autofocus: true, point: device, secondary: second)
                              },
                              pinch: { zoom, _ in
-                                 guard !state.route.isMulti || side == .horizontal else { return }
-                                 model.engine?.adjust(zoom: zoom)
+                                 model.engine?.reframe(side, zoom: zoom)
                              })
                     .accessibilityLabel("Pré-visualização \(side.label), \(side.ratio)")
             }
-            if model.grid || model.reticle || model.showLevel {
-                Guides(grid: model.grid, reticle: model.reticle, level: model.showLevel)
+            if model.grid || model.reticle || state.guideEnabled {
+                Guides(grid: model.grid, reticle: model.reticle, angle: state.guideEnabled ? state.levelAngle : nil)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+            }
+            if state.followEnabled {
+                TrackingOverlay(model: model, side: side)
+                    .allowsHitTesting(false).accessibilityHidden(true)
             }
             if !state.videoReady {
                 ProgressView().tint(.white).allowsHitTesting(false)
@@ -56,21 +65,31 @@ struct Viewfinder: View {
             guard !Task.isCancelled else { return }
             withAnimation { marker = nil }
         }
-        .overlay(alignment: .topLeading) {
+        .overlay(alignment: .top) {
             HStack(spacing: 5) {
                 Circle().fill(color).frame(width: 6, height: 6)
                 Text(side.ratio)
+                Text(state.profile[side].resolution.name)
                 if state.route.isMulti {
                     let lens = side == .horizontal ? state.route.primary : (state.route.secondary ?? state.route.primary)
                     Text(state.capabilities.lensNames[lens] ?? lens.name)
                 }
-                if state.scaledSide == side { Image(systemName: "arrow.up.right.and.arrow.down.left") }
+                if state.enlargedOutputs.contains(side) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(Palette.gold)
+                        .accessibilityLabel("Imagem ampliada")
+                }
             }
             .font(.system(.caption2, design: .monospaced, weight: .semibold))
-            .padding(.horizontal, 9).padding(.vertical, 6)
+            .lineLimit(1).minimumScaleFactor(0.65)
+            .padding(.horizontal, 8).padding(.vertical, 5)
             .background(.black.opacity(0.65), in: Capsule())
             .padding(9)
             .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomLeading) {
+            if state.phase.takesInput, let minimum = state.minimumCrop[side] {
+                CropMenu(model: model, side: side, minimum: minimum)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
@@ -82,81 +101,155 @@ struct Viewfinder: View {
 }
 
 @MainActor
-struct MonitorPanel: View {
+private struct CropMenu: View {
     @ObservedObject var model: CameraModel
-    private var state: CameraState { model.state }
+    let side: VideoSide
+    let minimum: Double
+    private var factor: Double { model.state.framing[side].zoom }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            rows(compact: false)
-            rows(compact: true)
-            ScrollView { rows(compact: true) }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func rows(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 13) {
-            Group {
-                Text(state.route.primary.name.uppercased())
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .tracking(0.7)
-                    .foregroundStyle(Palette.secondary)
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(state.controls.zoom == 1 ? state.capabilities.lensNames[state.route.primary] ?? "1×" : String(format: "×%.1f", state.controls.zoom))
-                        .font(.system(size: compact ? 21 : 29, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Palette.mint)
-                    Spacer(minLength: 0)
-                    Text(String(format: "%+.1f EV", state.controls.exposure))
-                        .font(.caption2.weight(.medium))
+        Menu {
+            Section("Recorte \(side.ratio)") {
+                if minimum < 0.999 {
+                    Button("Mostrar tudo · com barras") { model.engine?.reframe(side, zoom: minimum) }
+                        .disabled(factor <= minimum + 0.001)
+                }
+                Button("Preencher · 1×") { model.engine?.reframe(side, zoom: 1) }
+                    .disabled(abs(factor - 1) < 0.001)
+                if factor > minimum + 0.001 {
+                    Button("Afastar") { model.engine?.reframe(side, zoom: factor / 1.25) }
+                } else {
+                    Text("Limite do sensor neste visor")
+                }
+                Button("Aproximar") { model.engine?.reframe(side, zoom: factor * 1.25) }
+                    .disabled(factor >= 4)
+            }
+            if model.state.phase == .ready {
+                let route = model.state.route
+                let routes = model.state.capabilities.routes
+                let one = CameraRoute(primary: .ultra)
+                let two = side == .vertical ? CameraRoute(primary: route.primary, secondary: .ultra)
+                    : CameraRoute(primary: .ultra, secondary: route.secondary ?? route.primary)
+                if !route.isMulti && route != one && route.primary != .front && routes.contains(one) {
+                    Section("Campo de visão mais amplo") {
+                        Button("0,5× nos dois visores") { model.engine?.select(route: one) }
+                    }
+                }
+                if route != two && routes.contains(two) {
+                    Section("Duas câmaras · pode reduzir FPS ou resolução") {
+                        Button("0,5× apenas no visor \(side.ratio)") { model.engine?.select(route: two) }
+                    }
                 }
             }
-            if !compact {
-                Text(state.route.isMulti ? "H · \(state.route.primary.name)\nV · \(state.route.secondary?.name ?? "")" :
-                    (state.controls.zoom == 1 ? "Objetiva física" : (state.capabilities.native2x && state.controls.zoom == 2 ? "Recorte do sensor" : "Zoom digital")))
-                    .font(.caption2.weight(.medium)).lineLimit(2).foregroundStyle(Palette.secondary)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: factor < 1 ? "rectangle.expand.vertical" : "viewfinder")
+                Text(String(format: "%.2f×", factor))
             }
-            Divider()
-            if state.kind == .video { Meter(state: state) }
-            valueLabel("thermometer.medium", state.conditions.caption, state.conditions.load >= .serious)
-            if let bytes = state.conditions.availableBytes {
-                valueLabel("externaldrive", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file), bytes < 1_000_000_000)
-            }
-            if state.kind == .video, let minutes = state.conditions.estimatedMinutes(state.profile) {
-                valueLabel("internaldrive", "≈ \(minutes) min", minutes < 3)
-            }
-            if state.phase.isBusy && state.kind == .video {
-                valueLabel("waveform.path", String(format: "H %.1f · V %.1f", state.horizontalFPS, state.verticalFPS), false)
-                if state.losses > 0 { valueLabel("exclamationmark.triangle", "\(state.losses) perdas", true) }
-            } else if !compact {
-                Text("Toca na imagem para focar. Junta dois dedos para ajustar o zoom.")
-                    .font(.caption2)
-                    .foregroundStyle(Palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(4)
-            }
-            if let enlarged = state.scaledSide {
-                Text("\(enlarged.label) ampliado")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Palette.gold)
-            }
+            .font(.system(.caption2, design: .rounded, weight: .bold)).monospacedDigit()
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(.black.opacity(0.7), in: Capsule())
+            .frame(minHeight: 40).contentShape(Rectangle())
         }
-        .monospacedDigit()
-        .lineLimit(1).minimumScaleFactor(0.74)
-    }
-
-    private func valueLabel(_ icon: String, _ label: String, _ warning: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).frame(width: 15)
-            Text(label)
-        }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(warning ? Palette.gold : Palette.secondary)
+        .padding(.leading, 7)
+        .accessibilityLabel("Recorte \(side.label), independente da lente")
+        .accessibilityValue(String(format: "%.2f×", factor))
     }
 }
 
+@MainActor
+private struct TrackingOverlay: View {
+    @ObservedObject var model: CameraModel
+    let side: VideoSide
+    var body: some View {
+        let state = model.state
+        let key: VideoSide = state.route.isMulti ? side : .horizontal
+        GeometryReader { proxy in
+            if let plan = model.feed.snapshot()?.geometry(side)[side] {
+                let boxes = state.subjects[key] ?? []
+                ForEach(Array(boxes.enumerated()), id: \.offset) { _, box in
+                    if let rect = box.rect(in: plan) {
+                        let chosen = state.activeTargets[key] == box && state.tracking[key] == .selected
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(chosen ? Palette.gold : Color.white.opacity(0.82), lineWidth: chosen ? 2 : 1)
+                            .frame(width: rect.size.width * proxy.size.width,
+                                   height: rect.size.height * proxy.size.height)
+                            .position(x: (rect.origin.x + rect.size.width / 2) * proxy.size.width,
+                                      y: (rect.origin.y + rect.size.height / 2) * proxy.size.height)
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if state.tracking[key] == .searching || state.tracking[key] == .lost {
+                Text(state.tracking[key] == .searching ? "À procura" : "Seleciona")
+                    .font(.caption2.bold()).padding(5).background(.black.opacity(0.7), in: Capsule()).padding(6)
+            }
+        }
+    }
+}
+
+struct SoundColumn: View {
+    let state: CameraState
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: state.audioReady ? "mic.fill" : "mic.slash").font(.body)
+            GeometryReader { proxy in
+                let h = max(1, (proxy.size.height - 22) / 12)
+                VStack(spacing: 2) {
+                    ForEach((0..<12).reversed(), id: \.self) { i in
+                        let color = i >= 10 ? Palette.recording : (i >= 8 ? Palette.gold : Palette.mint)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(color.opacity(state.audioReady && state.audioLevel * 12 > Float(i) ? 1 : 0.16))
+                            .frame(height: h)
+                    }
+                }
+            }
+            .frame(width: 19, alignment: .center)
+            Text(state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dB" : "—")
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
+        }
+        .font(.caption2.weight(.semibold))
+        .padding(.vertical, 12).frame(maxWidth: 62, maxHeight: 192)
+        .background(Palette.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.14)) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Pico do microfone")
+        .accessibilityValue(state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dBFS" : "Sem áudio")
+    }
+}
+
+struct SceneColumn: View {
+    let state: CameraState
+    var body: some View {
+        VStack(spacing: 12) {
+            if state.showHistogram, !state.histogram.isEmpty {
+                Canvas { context, extent in
+                    let step = extent.width / CGFloat(state.histogram.count)
+                    for (i, sample) in state.histogram.enumerated() {
+                        let bar = CGFloat(sample) * extent.height
+                        let rect = CGRect(x: CGFloat(i) * step, y: extent.height - bar,
+                                          width: max(1, step), height: bar)
+                        context.fill(Path(rect), with: .color(i > 44 ? Palette.gold : Palette.mint))
+                    }
+                }
+                .frame(height: 38)
+                .accessibilityLabel("Histograma de luminância da câmara principal")
+            }
+            Image(systemName: state.scene == .low ? "moon.stars" : "sun.max")
+                .font(.body).foregroundStyle(Palette.gold)
+            Text(state.scene.rawValue)
+            Text(String(format: "%+.1f EV", state.controls.exposure)).monospacedDigit()
+            if state.conditions.stabilized { Image(systemName: "hand.raised.fill").foregroundStyle(Palette.mint) }
+        }
+        .font(.caption2.weight(.medium)).minimumScaleFactor(0.68).lineLimit(1)
+        .padding(.vertical, 12).padding(.horizontal, 6)
+        .frame(maxWidth: 76)
+        .background(Palette.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.14)) }
+    }
+}
 
 struct Meter: View {
     let state: CameraState
@@ -176,30 +269,10 @@ struct Meter: View {
     }
 }
 
-@MainActor
-private final class HorizonLevel: ObservableObject {
-    private let motion = CMMotionManager()
-    @Published var angle: Double?
-    func setActive(_ active: Bool) {
-        motion.stopDeviceMotionUpdates()
-        angle = nil
-        guard active && motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 1.0 / 15
-        motion.startDeviceMotionUpdates(to: .main) { [weak self] value, _ in
-            guard let g = value?.gravity, hypot(g.x, g.y) > 0.18 else { self?.angle = nil; return }
-            let tilt = atan2(g.x, -g.y)
-            self?.angle = tilt - (tilt / (.pi / 2)).rounded() * (.pi / 2)
-        }
-    }
-    deinit { motion.stopDeviceMotionUpdates() }
-}
-
 private struct Guides: View {
     let grid: Bool
     let reticle: Bool
-    let level: Bool
-    @StateObject private var horizon = HorizonLevel()
-    @Environment(\.scenePhase) private var phase
+    let angle: Double?
 
     var body: some View {
         GeometryReader { box in
@@ -220,7 +293,7 @@ private struct Guides: View {
                     Rectangle().fill(.white).frame(width: 31, height: 1)
                     Rectangle().fill(.white).frame(width: 1, height: 31)
                 }
-                if level, let angle = horizon.angle {
+                if let angle {
                     Capsule().fill(.white.opacity(0.6)).frame(width: size.width * 0.45, height: 1)
                     Capsule().fill(abs(angle) < 0.02 ? Palette.mint : Palette.gold)
                         .frame(width: size.width * 0.35, height: 2)
@@ -228,10 +301,7 @@ private struct Guides: View {
                 }
             }.frame(width: size.width, height: size.height).shadow(radius: 1)
         }
-        .onAppear { horizon.setActive(level && phase == .active) }
-        .onChange(of: level) { _, flag in horizon.setActive(flag && phase == .active) }
-        .onChange(of: phase) { _, next in horizon.setActive(level && next == .active) }
-        .onDisappear { horizon.setActive(false) }
+
     }
 }
 
@@ -246,9 +316,92 @@ struct CameraAdjustments: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Visores") {
+                    Toggle("Grelha de terços", isOn: $model.grid)
+                    Toggle("Mira central", isOn: $model.reticle)
+                    Toggle("Zebra · altas luzes", isOn: $model.zebra)
+                    Toggle("Histograma de luminância", isOn: Binding(get: { model.state.showHistogram },
+                        set: { model.engine?.assist(histogram: $0) }))
+                    if model.state.motionAvailable {
+                        Toggle("Nível de horizonte", isOn: Binding(get: { model.state.guideEnabled },
+                            set: { model.engine?.assist(level: $0) }))
+                    }
+                    Toggle("Imagem sobre imagem", isOn: $model.inset)
+                }
                 Section {
+                    Toggle("Seguir pessoa", isOn: Binding(get: { model.state.followEnabled },
+                        set: { model.engine?.assist(follow: $0) }))
+                    if caps.standard {
+                        Toggle("Estabilização automática", isOn: Binding(get: { controls.stabilize },
+                            set: { model.engine?.select(stabilize: $0) }))
+                            .disabled(model.state.phase != .ready)
+                        LabeledContent("Modo ativo", value: data.stabilization.joined(separator: " + "))
+                        if caps.adaptiveStabilization && controls.stabilize, let motion = model.state.movement {
+                            let intensity = motion == .strong ? "Forte" : (motion == .moving ? "Moderado" : "Suave")
+                            LabeledContent(model.state.phase.isBusy ? "Movimento ao iniciar" : "Movimento", value: intensity)
+                        }
+                    }
+                    if model.state.motionAvailable {
+                        Toggle("Corrigir inclinação", isOn: Binding(get: { model.state.correctHorizon },
+                            set: { model.engine?.assist(horizon: $0) }))
+                    }
+                } header: { Text("Movimento") } footer: {
+                    Text("Toca num rosto ou corpo para seguir. Toca fora para soltar. O horizonte corrige pequenas inclinações com algum recorte, apenas no modo sem barras.")
+                }
+                if model.state.kind == .video && caps.microphone {
+                    Section {
+                        Picker("Microfone", selection: Binding(get: { controls.audioPreference },
+                            set: { model.engine?.select(audio: $0) })) {
+                            ForEach(MicrophoneChoice.allCases.filter {
+                                if controls.audioPreference == $0 { return true }
+                                switch $0 {
+                                case .external: return data.externalMic
+                                case .bluetooth: return data.bluetoothStereo || data.headsetOutput || data.bluetoothMic
+                                default: return true
+                                }
+                            }) { choice in
+                                Text(choice.rawValue).tag(choice)
+                            }
+                        }
+                        LabeledContent("Entrada ativa", value: data.audioInput?.rawValue ?? "A verificar")
+                        if data.bluetoothStereo { Text("Saída estéreo Bluetooth · A2DP") }
+                        if data.bluetoothHQ {
+                            Text("Microfone Bluetooth em alta qualidade").foregroundStyle(Palette.mint)
+                        } else if data.headsetOutput {
+                            Text("Bluetooth em modo de chamadas · HFP").foregroundStyle(Palette.gold)
+                        }
+                        if caps.windAvailable {
+                            Toggle("Redução de vento", isOn: Binding(get: { controls.windReduction },
+                                set: { model.engine?.select(wind: $0) }))
+                        }
+                        Toggle("Realçar voz e nivelar ganho", isOn: Binding(get: { controls.voiceEnhancement },
+                            set: { model.engine?.select(voice: $0) }))
+                    } header: { Text("Som") } footer: {
+                        Text("A música pode continuar a tocar. Só se grava o microfone. O microfone Bluetooth pode baixar a qualidade da reprodução. Desliga o realce para manter a dinâmica original.")
+                    }
+                    .disabled(model.state.phase != .ready)
+                }
+                Section {
+                    ForEach(VideoSide.allCases) { side in
+                        if let minimum = model.state.minimumCrop[side] {
+                            adjustment(side.label, String(format: "%.2f×", model.state.framing[side].zoom))
+                            Slider(value: Binding(get: { model.state.framing[side].zoom },
+                                set: { model.engine?.reframe(side, zoom: $0) }), in: minimum...4)
+                                .accessibilityLabel("Recorte \(side.label)")
+                        }
+                    }
+                    Button("Repor os dois recortes") {
+                        for side in VideoSide.allCases { model.engine?.reframe(side, zoom: 1) }
+                    }
+                } header: { Text("Enquadramentos independentes") } footer: {
+                    Text("1× preenche o visor. Abaixo de 1× aparecem barras para mostrar mais área. As setas indicam ampliação de píxeis na saída. Na objetiva principal, 2× indica recorte nativo e 2× D indica zoom digital.")
+                }
+                Section {
+                    DisclosureGroup("Ajustes avançados da objetiva") {
+                        Text(model.state.route.isMulti ? "Apenas na câmara horizontal" : "Aplicados aos dois visores")
+                            .font(.footnote).foregroundStyle(Palette.secondary)
                     if caps.zoom.lowerBound < caps.zoom.upperBound {
-                        adjustment("Zoom", String(format: "%.1f×", controls.zoom))
+                        adjustment("Zoom do sensor", String(format: "%.1f×", controls.zoom))
                         Slider(value: Binding(get: { controls.zoom }, set: { model.engine?.adjust(zoom: $0) }),
                                in: caps.zoom).accessibilityLabel("Zoom")
                     }
@@ -258,15 +411,9 @@ struct CameraAdjustments: View {
                                in: Float(0)...Float(1)).accessibilityLabel("Foco manual")
                         Button("Foco automático") { model.engine?.adjust(autofocus: true) }
                     }
-                    if caps.standard {
-                        Toggle("Estabilização padrão", isOn: Binding(get: { controls.stabilize }, set: {
-                            model.engine?.select(stabilize: $0)
-                        })).disabled(model.state.phase != .ready)
                     }
-                } header: {
-                    Text(model.state.route.isMulti ? "Objetiva principal · H" : "Objetiva")
                 }
-                Section("Exposição") {
+                DisclosureGroup("Exposição manual") {
                     if caps.ev.lowerBound < caps.ev.upperBound && controls.iso == nil {
                         adjustment("Compensação", String(format: "%+.1f EV", controls.exposure))
                         Slider(value: Binding(get: { controls.exposure }, set: { model.engine?.adjust(exposure: $0) }),
@@ -290,7 +437,7 @@ struct CameraAdjustments: View {
                     }
                 }
                 if caps.manualWhiteBalance {
-                    Section("Balanço de brancos") {
+                    DisclosureGroup("Balanço de brancos") {
                         let k = min(9000, max(2500, controls.kelvin ?? (data.kelvin > 0 ? data.kelvin : 5500)))
                         adjustment("Temperatura", String(format: "%.0f K", k))
                         Slider(value: Binding(get: { k }, set: { model.engine?.adjust(kelvin: $0) }),
@@ -300,13 +447,24 @@ struct CameraAdjustments: View {
                         }.disabled(controls.kelvin == nil)
                     }
                 }
-                Section("Guias do visor") {
-                    Toggle("Grelha de terços", isOn: $model.grid)
-                    Toggle("Mira central", isOn: $model.reticle)
-                    if CMMotionManager().isDeviceMotionAvailable {
-                        Toggle("Nível de horizonte", isOn: $model.showLevel)
+                Section("Estado") {
+                    LabeledContent("Sensor", value: model.state.sourceSize ?? "—")
+                    LabeledContent("Objetiva", value: model.state.route.primary.name)
+                    let zoom = data.sensorZoom
+                    let zoomType = abs(zoom - 1) < 0.01 ? "Objetiva física" :
+                        (caps.native2x && abs(zoom - 2) < 0.01 ? "Recorte nativo" :
+                        (zoom > caps.nativeZoomLimit ? "Digital ampliado" : "Recorte digital"))
+                    adjustment(zoomType, String(format: "%.2f×", zoom))
+                    LabeledContent("Carga", value: data.caption)
+                    if data.boost { Text("Reforço de pouca luz ativo") }
+                    if let space = data.availableBytes {
+                        LabeledContent("Espaço", value: ByteCountFormatter.string(fromByteCount: space, countStyle: .file))
+                    }
+                    if let minutes = data.estimatedMinutes(model.state.profile) {
+                        LabeledContent("Gravação estimada", value: "≈ \(minutes) min")
                     }
                 }
+                Button("Informações e licenças") { model.infoOpen = true }
                 Button("Repor os ajustes da objetiva") {
                     model.engine?.adjust(zoom: 1, exposure: 0, autofocus: true, point: Point2(0.5, 0.5),
                                          autoExposure: true, autoWhite: true)
@@ -316,6 +474,7 @@ struct CameraAdjustments: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK", action: close) } }
         }
+        .sheet(isPresented: $model.infoOpen) { CameraDetails(model: model) }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .tint(Palette.mint)

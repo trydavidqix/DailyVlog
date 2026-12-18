@@ -169,6 +169,13 @@ final class MovieChannel: RecordingSink {
         if encoder == nil {
             guard try ready(.video) else { return nil }
         }
+        return try reserveForLive()
+    }
+
+    /// The live path can render while the writer is transiently busy. The
+    /// recorder checks readiness for the entire pair just before appending.
+    func reserveForLive() throws -> CVPixelBuffer? {
+        guard !closing, writer.status == .writing else { throw failure("O gravador deixou de aceitar imagens.") }
         guard let pool = encoder?.pool ?? adaptor?.pixelBufferPool else { throw failure("Sem memória de vídeo disponível.") }
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,

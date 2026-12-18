@@ -141,7 +141,10 @@ struct LibraryScreen: View {
         if let gaps = item.sourceGaps, gaps > 0 { values.append("\(gaps) intervalos em falta no relógio") }
         if item.discontinuity { values.append("Descontinuidade") }
         if let source = item.actualSource { values.append("Fonte \(source)") }
-        if let scaled = item.scaledSide { values.append("\(scaled.label) ampliado") }
+        if let count = item.pauses { values.append("\(count) retomas") }
+        if let sides = item.enlargedOutputs, !sides.isEmpty {
+            values.append("Ampliação · " + sides.map(\.ratio).joined(separator: " + "))
+        } else if let scaled = item.scaledSide { values.append("Ampliação · \(scaled.ratio)") }
         return values.joined(separator: "  ·  ")
     }
 
@@ -203,7 +206,7 @@ private struct MoviePlayer: View {
         }
         .onAppear {
             let sound = AVAudioSession.sharedInstance()
-            try? sound.setCategory(.playback, mode: .moviePlayback)
+            try? sound.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
             try? sound.setActive(true)
             let movie = AVPlayer(url: url)
             player = movie
@@ -232,12 +235,13 @@ struct CameraDetails: View {
                     LabeledContent("Saída", value: state.profile.label)
                     if state.kind == .video {
                         ForEach(VideoSide.allCases) { side in
-                            let codec = MovieChannel.codec(state.profile, side: side) == .hevc ? "HEVC" : "H.264"
+                            let type = MovieChannel.codec(state.profile, side: side)
+                            let codec = type == .proRes422LT ? "ProRes 422 LT" : (type == .hevc ? "HEVC" : "H.264")
                             LabeledContent(side.ratio, value: codec + (state.profile.log ? " · Apple Log 10 bits" : " · SDR"))
                         }
                     } else { LabeledContent("Foto", value: "JPEG · sRGB") }
                     LabeledContent("Som", value: state.audioReady ? "Microfone · AAC" : "Indisponível")
-                    LabeledContent("Estabilização", value: state.conditions.stabilized ? "Padrão" : "Inativa")
+                    LabeledContent("Estabilização", value: state.conditions.stabilization.joined(separator: " + "))
                     LabeledContent("Pressão", value: state.conditions.caption)
                     if let hw = state.conditions.hardwareCost, let pressure = state.conditions.pressureCost {
                         LabeledContent("Custo MultiCam", value: String(format: "%.0f%%", hw * 100))

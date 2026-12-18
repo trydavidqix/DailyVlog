@@ -5,14 +5,16 @@ import VideoToolbox
 /// both hardware encoders. Long GOP modes request periodic keyframes explicitly.
 enum EncoderPlan: String, Codable, CaseIterable, Sendable {
     case original, hevcPeak, hevcAVC, avcHEVC, avcPeak, lowHEVC, lowAVC
-    case hevcLT, hevcLT422
+    case hevcLT, hevcLT422, hevcProxy
 
-    var proRes: Bool { self == .hevcLT || self == .hevcLT422 }
+    var proRes: Bool { self == .hevcLT || self == .hevcLT422 || self == .hevcProxy }
+    var productionLT: Bool { self == .hevcLT || self == .hevcLT422 }
 
     var lowLatency: Bool { self == .lowAVC || self == .lowHEVC }
 
     func codec(_ side: VideoSide) -> CMVideoCodecType {
         switch self {
+        case .hevcProxy: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422Proxy
         case .hevcLT, .hevcLT422: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422LT
         case .hevcAVC: return side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         case .avcHEVC: return side == .horizontal ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC
@@ -43,6 +45,9 @@ struct EncoderRun: Codable, Sendable {
     var workSeconds = 0.0
     var thermal = 0
     var paced: Bool?
+    var bytesH: Int64?
+    var bytesV: Int64?
+    var fourCounts: [Int]?
     var throughput: Double {
         guard seconds > 0 else { return 0 }
         return Double(solo ? framesH : min(framesH, framesV)) / seconds
@@ -51,24 +56,37 @@ struct EncoderRun: Codable, Sendable {
 
 struct EncoderSurvey: Codable, Sendable {
     static var url: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Compression.json") }
+    static var capacityURL: URL { URL.cachesDirectory.appendingPathComponent("DailyVlog-Capacity.json") }
     static var proURL: URL { URL.cachesDirectory.appendingPathComponent("AppCam-Compression-Pro.json") }
     var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     var state = "ready"
     var runs = [EncoderRun]()
+
+    /// Only these app updates retain the same device calibration and codecs.
+    /// Build 6 predates the independent ProRes LT survey.
+    static func accepts(build: String, current: String, pro: Bool) -> Bool {
+        guard build != current else { return true }
+        switch current {
+        case "7": return build == "6" && !pro
+        case "8", "9":
+            return (build == "6" && !pro) || build == "7" || (current == "9" && build == "8")
+        default: return false
+        }
+    }
 
     static func load(pro: Bool = false) -> Self? {
         guard let data = try? Data(contentsOf: pro ? proURL : url),
               let report = try? JSONDecoder().decode(Self.self, from: data),
               report.state == "done", let build = report.build,
               let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-              build == current || (!pro && current == "7" && build == "6") else { return nil }
+              accepts(build: build, current: current, pro: pro) else { return nil }
         return report
     }
 
     /// The optional LT mode must pass both throughput and real-time pacing.
     /// No unseen load is inferred from this short capacity check.
     var proPlan: EncoderPlan? {
-        let good = runs.filter { $0.plan.proRes && !$0.dual && !$0.solo && $0.hardware &&
+        let good = runs.filter { $0.plan.productionLT && !$0.dual && !$0.solo && $0.hardware &&
             $0.status == "complete" && $0.framesH == 120 && $0.framesV == 120 && $0.thermal < 2 }
         return good.filter { run in
             run.paced == false && run.throughput >= 66 && good.contains {
@@ -135,7 +153,7 @@ final class RealtimeEncoder {
         forceInterval = plan.lowLatency ? mode.fps * 2 : 0
         let codec = calibrated ? plan.codec(side) :
             (MovieChannel.codec(profile, side: side) == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264)
-        let isLT = codec == kCMVideoCodecType_AppleProRes422LT
+        let isLT = codec == kCMVideoCodecType_AppleProRes422LT || codec == kCMVideoCodecType_AppleProRes422Proxy
         pixelType = isLT && plan == .hevcLT422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :
             MovieChannel.pixelType(for: profile)
         worker = DispatchQueue(label: "appcam.video." + side.rawValue, qos: .userInitiated)

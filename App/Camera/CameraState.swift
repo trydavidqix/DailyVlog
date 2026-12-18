@@ -31,11 +31,11 @@ struct CameraRoute: Hashable, Identifiable, Sendable {
 }
 
 enum CameraPhase: Equatable {
-    case offline, configuring, ready, snapshot, arming, recording, closing, adapting, checking, failed
+    case offline, configuring, ready, snapshot, arming, recording, pausing, paused, resuming, closing, adapting, checking, failed
 
-    var takesInput: Bool { self == .ready || self == .recording }
-    var canStop: Bool { self == .arming || self == .recording || self == .adapting }
-    var isBusy: Bool { [.snapshot, .arming, .recording, .closing, .adapting, .checking].contains(self) }
+    var takesInput: Bool { self == .ready || self == .recording || self == .paused }
+    var canStop: Bool { [.arming, .recording, .pausing, .paused, .resuming, .adapting].contains(self) }
+    var isBusy: Bool { [.snapshot, .arming, .recording, .pausing, .paused, .resuming, .closing, .adapting, .checking].contains(self) }
 
     var caption: String {
         switch self {
@@ -45,6 +45,9 @@ enum CameraPhase: Equatable {
         case .ready: return "Pronto"
         case .arming: return "A sincronizar"
         case .recording: return "A gravar"
+        case .pausing: return "A sincronizar a pausa"
+        case .paused: return "Em pausa"
+        case .resuming: return "A retomar"
         case .closing: return "A fechar os vídeos"
         case .adapting: return "A reduzir a qualidade"
         case .checking: return "A verificar os vídeos"
@@ -76,6 +79,21 @@ struct CameraState {
     var message: String?
     var sourceSize: String?
     var scaledSide: VideoSide?
+    var enlargedOutputs = Set<VideoSide>()
+    var framing = FrameAdjustments()
+    var minimumCrop = [VideoSide: Double]()
+    var correctHorizon = false
+    var guideEnabled = false
+    var levelAngle: Double?
+    var motionAvailable = false
+    var movement: MotionIntensity?
+    var activeTargets = [VideoSide: SubjectBox]()
+    var followEnabled = false
+    var showHistogram = true
+    var histogram: [Double] = []
+    var scene = SceneLight.balanced
+    var subjects = [VideoSide: [SubjectBox]]()
+    var tracking = [VideoSide: FollowState]()
     var videoReady = false
     var audioReady = false
     var audioLevel: Float = 0

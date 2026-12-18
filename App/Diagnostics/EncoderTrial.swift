@@ -12,6 +12,7 @@ enum CompressionExercise {
         private let group = DispatchGroup()
         private let lock = NSLock()
         private var counts = [0, 0]
+        private var byteCounts = [Int64(0), Int64(0)]
         let pts: CMTime
         init(_ pts: CMTime) { self.pts = pts }
 
@@ -20,6 +21,7 @@ enum CompressionExercise {
             encoder.encode(image, pts: pts) { [self] sample in
                 lock.lock()
                 counts[index] = sample == nil ? 0 : 1
+                if let sample { byteCounts[index] = Int64(CMSampleBufferGetTotalSampleSize(sample)) }
                 lock.unlock()
                 group.leave()
             }
@@ -35,6 +37,8 @@ enum CompressionExercise {
             defer { lock.unlock() }
             result.framesH += counts[0]
             result.framesV += counts[1]
+            result.bytesH = (result.bytesH ?? 0) + byteCounts[0]
+            result.bytesV = (result.bytesV ?? 0) + byteCounts[1]
             return counts[0] == 1 && (other == nil || counts[1] == 1)
         }
     }
@@ -109,10 +113,71 @@ enum CompressionExercise {
         Double(delta.components.seconds) + Double(delta.components.attoseconds) * 1e-18
     }
 
+    /// Probe four concurrent H.264 sessions in memory. This cannot establish
+    /// simultaneous sensor support, a safe sustained rate or usable MOV files.
+    static func fourOutputs() -> EncoderRun {
+        var result = EncoderRun(plan: .original, dual: false)
+        result.fourCounts = [0, 0, 0, 0]
+        do {
+            let profile = CaptureProfile.hd30
+            let outputs = try (0..<4).map { i in
+                try RealtimeEncoder(profile, side: i % 2 == 0 ? .horizontal : .vertical, direct: true)
+            }
+            result.hardware = outputs.allSatisfy(\.hardwareConfirmed)
+            guard result.hardware else { return result }
+            let h = Pattern(VideoSide.horizontal.size(for: profile))
+            let v = Pattern(VideoSide.vertical.size(for: profile))
+            var a = EncoderRun(plan: .original, dual: false)
+            var b = a
+            var slots = [(Slot, Slot)]()
+            let clock = ContinuousClock.now
+            let anchor = DispatchTime.now()
+            let timer = DispatchSemaphore(value: 0)
+            result.paced = true
+            result.status = "running"
+            for tick in 0..<frames {
+                result.thermal = max(result.thermal, ProcessInfo.processInfo.thermalState.rawValue)
+                if result.thermal >= 2 || Task.isCancelled || clock.duration(to: .now) > .seconds(6) {
+                    result.status = "stopped"
+                    break
+                }
+                _ = timer.wait(timeout: anchor + .nanoseconds(tick * 1_000_000_000 / 30))
+                if slots.count == 5 {
+                    let pair = slots.removeFirst()
+                    if !pair.0.collect(&a, first: outputs[0], other: outputs[1]) ||
+                        !pair.1.collect(&b, first: outputs[2], other: outputs[3]) {
+                        result.status = "delivery"
+                        break
+                    }
+                }
+                let pts = CMTime(value: Int64(tick), timescale: 30)
+                let group = (Slot(pts), Slot(pts))
+                for i in outputs.indices {
+                    let image = try (i % 2 == 0 ? h : v).frame(tick + i, for: outputs[i])
+                    (i < 2 ? group.0 : group.1).submit(image, to: outputs[i], index: i % 2)
+                }
+                slots.append(group)
+            }
+            for output in outputs { output.flush() }
+            for (p, q) in slots {
+                _ = p.collect(&a, first: outputs[0], other: outputs[1])
+                _ = q.collect(&b, first: outputs[2], other: outputs[3])
+            }
+            result.seconds = seconds(clock.duration(to: .now))
+            result.fourCounts = [a.framesH, a.framesV, b.framesH, b.framesV]
+            result.framesH = min(a.framesH, b.framesH)
+            result.framesV = min(a.framesV, b.framesV)
+            if result.status == "running" {
+                result.status = result.fourCounts?.min() == frames ? "complete" : "partial"
+            }
+        } catch { if result.status == "running" { result.status = "buffers" } }
+        return result
+    }
+
     static func run(_ plan: EncoderPlan, dual: Bool, solo: Bool = false, paced: Bool = false) -> EncoderRun {
         var result = EncoderRun(plan: plan, dual: dual, solo: solo)
         if plan.proRes { result.paced = paced }
-        let profile = plan.proRes ? CaptureProfile.mixedPro : CaptureProfile(.uhd, 60, dual ? .uhd : .hd, 60)
+        let profile = plan.proRes && !dual ? CaptureProfile.mixedPro : CaptureProfile(.uhd, 60, dual ? .uhd : .hd, 60)
         do {
             let first = try RealtimeEncoder(profile, side: .horizontal, direct: true, strategy: plan)
             let other = solo ? nil : try RealtimeEncoder(profile, side: .vertical, direct: true, strategy: plan)
@@ -173,7 +238,8 @@ private final class CompressionModel: ObservableObject {
     @Published var report = EncoderSurvey()
     private var worker: Task<Void, Never>?
     let pro = ProcessInfo.processInfo.arguments.contains("-AppCamProCheck")
-    var count: Int { pro ? 4 : 1 + 2 * EncoderPlan.allCases.filter { !$0.proRes }.count }
+    let research = ProcessInfo.processInfo.arguments.contains("-DailyVlogCapacity")
+    var count: Int { research ? 9 : (pro ? 4 : 1 + 2 * EncoderPlan.allCases.filter { !$0.proRes }.count) }
 
     func start() {
         guard report.state == "ready" else { return }
@@ -181,12 +247,21 @@ private final class CompressionModel: ObservableObject {
         persist()
         UIApplication.shared.isIdleTimerDisabled = true
         let onlyPro = pro
+        let capacity = research
         worker = Task.detached(priority: .userInitiated) { [weak self] in
             var checks = [(EncoderPlan, Bool, Bool, Bool)]()
-            if !onlyPro { checks.append((.hevcPeak, false, true, false)) }
-            for plan in EncoderPlan.allCases where plan.proRes == onlyPro {
-                checks.append((plan, false, false, false))
-                checks.append((plan, !onlyPro, false, onlyPro))
+            if capacity {
+                for plan in [EncoderPlan.hevcLT, .hevcProxy] {
+                    for dual in [false, true] {
+                        for paced in [false, true] { checks.append((plan, dual, false, paced)) }
+                    }
+                }
+            } else {
+                if !onlyPro { checks.append((.hevcPeak, false, true, false)) }
+                for plan in EncoderPlan.allCases where plan.proRes == onlyPro && plan != .hevcProxy {
+                    checks.append((plan, false, false, false))
+                    checks.append((plan, !onlyPro, false, onlyPro))
+                }
             }
             for (plan, dual, solo, paced) in checks {
                 if Task.isCancelled || ProcessInfo.processInfo.thermalState.rawValue >= 2 {
@@ -196,6 +271,11 @@ private final class CompressionModel: ObservableObject {
                 let result = autoreleasepool { CompressionExercise.run(plan, dual: dual, solo: solo, paced: paced) }
                 await self?.append(result)
                 if result.thermal >= 2 || Task.isCancelled { await self?.finish("stopped"); return }
+            }
+            if capacity && !Task.isCancelled {
+                let four = autoreleasepool { CompressionExercise.fourOutputs() }
+                await self?.append(four)
+                if four.thermal >= 2 || Task.isCancelled { await self?.finish("stopped"); return }
             }
             await self?.finish("done")
         }
@@ -208,7 +288,15 @@ private final class CompressionModel: ObservableObject {
     }
 
     private func persist() {
-        try? JSONEncoder().encode(report).write(to: pro ? EncoderSurvey.proURL : EncoderSurvey.url, options: [.atomic, .completeFileProtection])
+        let output = research ? EncoderSurvey.capacityURL : (pro ? EncoderSurvey.proURL : EncoderSurvey.url)
+        try? JSONEncoder().encode(report).write(to: output, options: [.atomic, .completeFileProtection])
+        // A successful synthetic LT measurement can restore a purged cache.
+        // Never promote Proxy, four-stream or dual-UHD research results.
+        if research, report.state == "done", report.proPlan != nil, EncoderSurvey.load(pro: true)?.proPlan == nil {
+            var lt = report
+            lt.runs = report.runs.filter { $0.plan.productionLT && !$0.dual && $0.fourCounts == nil }
+            try? JSONEncoder().encode(lt).write(to: EncoderSurvey.proURL, options: [.atomic, .completeFileProtection])
+        }
     }
 
     func finish(_ state: String) {
@@ -228,7 +316,7 @@ struct CompressionScreen: View {
     var body: some View {
         VStack(spacing: 18) {
             CameraMark()
-            Text("AppCam · Codificadores").font(.title2.bold())
+            Text("Daily Vlog · Codificadores").font(.title2.bold())
             Text("Padrões de imagem gerados em memória. Câmara e microfone desligados. Nenhuma gravação.")
                 .font(.subheadline).foregroundStyle(Palette.secondary)
             if model.report.state == "running" {
@@ -237,7 +325,7 @@ struct CompressionScreen: View {
                 Button("Interromper", role: .destructive) { model.finish("stopped") }.buttonStyle(.bordered)
             } else {
                 Text(model.report.state == "done" ? "Medição terminada" : "Sem medição ativa")
-                Text("Fecha o AppCam e volta a abri-lo para usar a câmara.").font(.footnote)
+                Text("Fecha o Daily Vlog e volta a abri-lo para usar a câmara.").font(.footnote)
             }
         }
         .padding(28).multilineTextAlignment(.center)

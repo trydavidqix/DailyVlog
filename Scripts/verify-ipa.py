@@ -1,4 +1,4 @@
-"""Check the unsigned AppCam device package on the runner and after download."""
+"""Check the unsigned Daily Vlog device package and its stable update identity."""
 
 import hashlib
 import plistlib
@@ -57,6 +57,12 @@ def verify(path):
         require(info["CFBundleSupportedPlatforms"] == ["iPhoneOS"] and 1 in info["UIDeviceFamily"],
                 "Not an iPhone app")
         require(info["CFBundleIdentifier"] == "dev.appcam.ios", "Unexpected bundle identifier")
+        if info["CFBundleShortVersionString"] not in ("0.1.0", "0.2.0"):
+            require(info.get("CFBundleDisplayName") == "Daily Vlog", "Incorrect display name")
+            icon = info.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+            require(icon.get("CFBundleIconName") == "AppIcon", "Missing primary app icon")
+            require(any(name.startswith(root + "AppIcon") and name.endswith(".png")
+                        for name in archive.namelist()), "Missing compiled app icon")
         require(archive.getinfo(root + "AppCam").external_attr >> 16 & 0o111, "Missing execute bit")
         verify_binary(archive.read(root + "AppCam"))
         require(archive.getinfo(root + "Assets.car").file_size > 0, "Empty assets")
@@ -65,7 +71,8 @@ def verify(path):
         privacy = plistlib.loads(archive.read(root + "PrivacyInfo.xcprivacy"))
         require(privacy == plistlib.loads((resources / "PrivacyInfo.xcprivacy").read_bytes()),
                 "Privacy manifest changed")
-    print("Validated unsigned AppCam for iPhone arm64", info["CFBundleShortVersionString"],
+    print("Validated unsigned", info.get("CFBundleDisplayName", info["CFBundleExecutable"]),
+          "for iPhone arm64", info["CFBundleShortVersionString"], "build", info["CFBundleVersion"],
           "minimum iOS", info["MinimumOSVersion"], "SHA-256", hashlib.sha256(path.read_bytes()).hexdigest())
 
 

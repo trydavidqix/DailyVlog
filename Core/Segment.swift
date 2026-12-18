@@ -4,23 +4,32 @@ struct SegmentKey: Codable, Hashable, Sendable {
     let take: UUID
     let number: Int
 
-    var name: String { "AppCam_\(take.uuidString)_\(number)" }
+    // Absent from 0.1/0.2 receipts. Never rename an existing recording.
+    private enum Naming: String, Codable, Sendable { case dailyVlog }
+    private let naming: Naming?
+    var name: String { "\(naming == .dailyVlog ? "DailyVlog" : "AppCam")_\(take.uuidString)_\(number)" }
 
     init(take: UUID = UUID(), number: Int = 1) {
+        self.init(take: take, number: number, naming: .dailyVlog)
+    }
+
+    private init(take: UUID, number: Int, naming: Naming?) {
         self.take = take
         self.number = number
+        self.naming = naming
     }
 
     init?(name: String) {
         let parts = name.split(separator: "_", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0] == "AppCam", let id = UUID(uuidString: String(parts[1])),
+        guard parts.count == 3, ["AppCam", "DailyVlog"].contains(parts[0]),
+              let id = UUID(uuidString: String(parts[1])),
               let n = Int(parts[2]), n > 0 else { return nil }
-        self.init(take: id, number: n)
+        self.init(take: id, number: n, naming: parts[0] == "DailyVlog" ? .dailyVlog : nil)
         guard self.name == name else { return nil }
     }
 
     func videoName(_ side: VideoSide) -> String { "\(name)_\(side.rawValue).mov" }
-    var next: SegmentKey { SegmentKey(take: take, number: number + 1) }
+    var next: SegmentKey { SegmentKey(take: take, number: number + 1, naming: naming) }
 }
 
 /// Aggregate counters only. A missing entry means a pre-0.2.0 receipt.
@@ -65,6 +74,9 @@ struct Segment: Codable, Identifiable, Sendable {
     var discontinuity = false
     var soundPackets = 0
     var scaledSide: VideoSide?
+    var enlargedOutputs: [VideoSide]?
+    var pauses: Int?
+    var audioGaps: Int?
     var actualSource: String?
     var reason: String?
     var issues: [String] = []

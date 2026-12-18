@@ -10,6 +10,17 @@ struct Conditions {
     var secondaryRotation: SensorRotation?
     var hardwareCost: Float?
     var pressureCost: Float?
+    var audioInput: MicrophoneChoice?
+    var externalMic = false
+    var bluetoothMic = false
+    var bluetoothHQ = false
+    var otherAudio = false
+    var bluetoothStereo = false
+    var headsetOutput = false
+    var windActive = false
+    var sensorZoom = 1.0
+    var boost = false
+    var stabilization = [String]()
     var iso: Float = 0
     var shutter: Double = 0
     var kelvin: Float = 0

@@ -12,9 +12,11 @@ struct AppCamApp: App {
                 ProcessInfo.processInfo.arguments.contains("-AppCamTesting") {
                 Color.black
             } else if ProcessInfo.processInfo.arguments.contains("-AppCamCompressionCheck") ||
-                        ProcessInfo.processInfo.arguments.contains("-AppCamProCheck") {
+                        ProcessInfo.processInfo.arguments.contains("-AppCamProCheck") ||
+                        ProcessInfo.processInfo.arguments.contains("-DailyVlogCapacity") {
                 CompressionScreen().preferredColorScheme(.dark)
-            } else if ProcessInfo.processInfo.arguments.contains("-AppCamCameraCheck") {
+            } else if ProcessInfo.processInfo.arguments.contains("-AppCamCameraCheck") ||
+                        ProcessInfo.processInfo.arguments.contains("-DailyVlogSuite") {
                 TrialScreen().preferredColorScheme(.dark)
             } else {
                 CameraScreen()
@@ -31,9 +33,9 @@ final class CameraModel: ObservableObject {
     @Published private(set) var permissionDenied = false
     @Published var libraryOpen = false
     @Published var infoOpen = false
-    @Published var grid = false
-    @Published var reticle = false
-    @Published var showLevel = false
+    @Published var grid = true
+    @Published var reticle = true
+    @Published var zebra = false
     @Published var inset = false
     @Published var swapInset = false
     let renderer = ImageRenderer()
@@ -100,7 +102,7 @@ final class CameraModel: ObservableObject {
 
     private func requestBackgroundTime() {
         guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Fechar AppCam") { [weak self] in
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Fechar Daily Vlog") { [weak self] in
             MainActor.assumeIsolated { self?.endBackgroundTask() }
         }
     }
@@ -112,9 +114,12 @@ final class CameraModel: ObservableObject {
     }
 
     func openLibrary() {
-        guard !state.phase.isBusy else { return }
-        engine?.suspend()
-        libraryOpen = true
+        guard !state.phase.isBusy, state.phase != .configuring else { return }
+        guard let engine else { libraryOpen = true; return }
+        engine.suspend { [weak self] in
+            guard let self, self.active else { return }
+            self.libraryOpen = true
+        }
     }
 
     func libraryDismissed() {

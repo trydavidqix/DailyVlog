@@ -51,6 +51,34 @@ struct AudioPipeline {
 
     init(format: MicrophoneFormat) { self.format = format }
 
+    /// Cut at a sample boundary while keeping the first/last written times
+    /// and counters across all parts of one take.
+    mutating func beginNewInterval() {
+        packets.removeAll(keepingCapacity: true)
+        lastPacketStart = nil
+        lastPacketEnd = nil
+    }
+
+    static func shifted(_ packet: CMSampleBuffer, by offset: CMTime) throws -> CMSampleBuffer {
+        if offset == .zero { return packet }
+        var timing = CMSampleTimingInfo()
+        var entries = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(packet, entryCount: 1,
+            arrayToFill: &timing, entriesNeededOut: &entries) == noErr, entries == 1,
+            timing.presentationTimeStamp.isNumeric, offset.isNumeric else {
+            throw RecordingError.audio("O microfone mudou de relógio durante a pausa.")
+        }
+        timing.presentationTimeStamp = CMTimeSubtract(timing.presentationTimeStamp, offset)
+        if timing.decodeTimeStamp.isNumeric { timing.decodeTimeStamp = CMTimeSubtract(timing.decodeTimeStamp, offset) }
+        var result: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+            sampleBuffer: packet, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleBufferOut: &result) == noErr, let result else {
+            throw RecordingError.audio("Não foi possível retomar o áudio em sincronia.")
+        }
+        return result
+    }
+
     private func end(of packet: CMSampleBuffer) -> CMTime {
         let amount = CMTime(value: Int64(CMSampleBufferGetNumSamples(packet)), timescale: format.sampleRate)
         return CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(packet), amount)

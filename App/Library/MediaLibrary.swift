@@ -23,12 +23,12 @@ enum SegmentFiles {
         directory.appendingPathComponent(id.videoName(side))
     }
 
-    static func receipt(_ id: SegmentKey) -> URL {
-        directory.appendingPathComponent(id.name).appendingPathExtension("json")
+    static func receipt(_ id: SegmentKey, in folder: URL = directory) -> URL {
+        folder.appendingPathComponent(id.name).appendingPathExtension("json")
     }
 
-    static func persist(_ segment: Segment) throws {
-        try JSONEncoder().encode(segment).write(to: receipt(segment.id), options: .atomic)
+    static func persist(_ segment: Segment, in folder: URL = directory) throws {
+        try JSONEncoder().encode(segment).write(to: receipt(segment.id, in: folder), options: .atomic)
     }
 
     static func hasMedia(_ id: SegmentKey) -> Bool {
@@ -41,9 +41,8 @@ enum SegmentFiles {
 actor SegmentStore {
     static let shared = SegmentStore()
 
-    func load() async throws -> [Segment] {
+    func load(in folder: URL = SegmentFiles.directory) async throws -> [Segment] {
         let fm = FileManager.default
-        let folder = SegmentFiles.directory
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                options: [.skipsHiddenFiles])
@@ -57,16 +56,32 @@ actor SegmentStore {
 
         var segments: [Segment] = []
         for id in ids {
-            let receipt = SegmentFiles.receipt(id)
+            let receipt = SegmentFiles.receipt(id, in: folder)
             var segment: Segment
             let exists = fm.fileExists(atPath: receipt.path)
-            if let data = try? Data(contentsOf: receipt),
+            // A protected file is not a corrupt index. Never move or overwrite it.
+            let contents: Data?
+            do { contents = exists ? try Data(contentsOf: receipt) : nil }
+            catch {
+                var locked = Segment(id: id, created: Date(), profile: nil)
+                locked.note("Índice temporariamente inacessível. Desbloqueia o iPhone e reabre a biblioteca.")
+                for side in VideoSide.allCases { locked.exported[side] = .uncertain }
+                segments.append(locked)
+                continue
+            }
+            if let data = contents,
                let saved = try? JSONDecoder().decode(Segment.self, from: data), saved.id == id {
                 segment = saved
             } else {
                 if exists {
                     let backup = folder.appendingPathComponent("backup-\(UUID().uuidString).json")
-                    try fm.moveItem(at: receipt, to: backup)
+                    do { try fm.moveItem(at: receipt, to: backup) }
+                    catch {
+                        var blocked = Segment(id: id, created: Date(), profile: nil)
+                        blocked.note("Índice danificado. Não foi possível criar uma cópia segura.")
+                        segments.append(blocked)
+                        continue
+                    }
                 }
                 segment = Segment(id: id, created: Date(), profile: nil)
                 segment.note("Ficheiro recuperado sem índice confirmado.")
@@ -78,7 +93,7 @@ actor SegmentStore {
                     segment.exported[side] = .uncertain
                     changed = true
                 }
-                let accessible = fm.fileExists(atPath: SegmentFiles.url(id, side).path)
+                let accessible = fm.fileExists(atPath: folder.appendingPathComponent(id.videoName(side)).path)
                 if !accessible && segment.playable.contains(side) {
                     segment.playable.removeAll { $0 == side }
                     segment.note("Falta o ficheiro \(side.ratio).")
@@ -86,22 +101,25 @@ actor SegmentStore {
                 }
             }
             if !segment.inspected {
-                segment = await inspect(segment)
+                segment = await inspect(segment, in: folder)
                 changed = true
             }
-            if changed { try SegmentFiles.persist(segment) }
+            if changed {
+                do { try SegmentFiles.persist(segment, in: folder) }
+                catch { segment.note("Não foi possível guardar a verificação do índice.") }
+            }
             segments.append(segment)
         }
         return segments.sorted { $0.created > $1.created }
     }
 
-    func inspect(_ original: Segment) async -> Segment {
+    func inspect(_ original: Segment, in folder: URL = SegmentFiles.directory) async -> Segment {
         var result = original
         result.playable = []
         let tolerance = 1.0 / Double(original.profile?.minimumFPS ?? 30) + 0.002
         var durations: [Double] = []
         for side in VideoSide.allCases {
-            let url = SegmentFiles.url(original.id, side)
+            let url = folder.appendingPathComponent(original.id.videoName(side))
             do {
                 guard FileManager.default.fileExists(atPath: url.path),
                       let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes > 0 else {
@@ -143,6 +161,15 @@ actor SegmentStore {
                 result.playable.append(side)
                 let videoRange = try await video.load(.timeRange)
                 durations.append(videoRange.duration.seconds)
+                if original.pairs == 0, videoRange.duration.seconds > 0.3 {
+                    // A fragmented file may have a readable header but a damaged tail.
+                    // Locate a frame near the final fragment before offering playback.
+                    let start = videoRange.end - CMTime(seconds: 0.25, preferredTimescale: 60_000)
+                    if try !Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.log == true,
+                                                 from: start) {
+                        result.note("Último fragmento de \(side.ratio) por confirmar.")
+                    }
+                }
                 if original.duration > 0, abs(videoRange.duration.seconds - original.duration) > tolerance {
                     result.note("Duração de vídeo inesperada em \(side.ratio).")
                 }
@@ -167,8 +194,10 @@ actor SegmentStore {
         return result
     }
 
-    private static func readsFirstFrame(_ asset: AVAsset, track: AVAssetTrack, video: Bool, log: Bool = false) throws -> Bool {
+    private static func readsFirstFrame(_ asset: AVAsset, track: AVAssetTrack, video: Bool, log: Bool = false,
+                                        from start: CMTime? = nil) throws -> Bool {
         let reader = try AVAssetReader(asset: asset)
+        if let start { reader.timeRange = CMTimeRange(start: start, duration: .positiveInfinity) }
         let settings: [String: Any] = video
             ? [kCVPixelBufferPixelFormatTypeKey as String: log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
             : [AVFormatIDKey: kAudioFormatLinearPCM]
@@ -188,10 +217,13 @@ actor SegmentStore {
     /// One PhotoKit transaction adds both resources. Pending is durable before
     /// Photos is called, so recovery after termination cannot add duplicates.
     func autoExport(_ input: Segment) async -> Bool {
-        guard input.playable.count == 2, input.exported.values.allSatisfy({ $0 == .local }),
+        guard input.isComplete, input.exported.values.allSatisfy({ $0 == .local }),
               PhotoDelivery.allowed else { return false }
         var copy = input
         let paths = VideoSide.allCases.map { SegmentFiles.url(copy.id, $0) }
+        let sizes = paths.compactMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+        guard sizes.count == 2, let free = Conditions.freeSpace(),
+              free > sizes.reduce(Int64(100_000_000), { $0 + Int64($1) }) else { return false }
         for side in VideoSide.allCases { copy.exported[side] = .pending }
         do { try SegmentFiles.persist(copy) } catch { return false }
         do {
@@ -252,15 +284,19 @@ actor StillStore {
     func files() -> [URL] {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return urls.filter { $0.pathExtension == "jpg" && $0.lastPathComponent.hasPrefix("AppCam_") }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        return urls.filter {
+            $0.pathExtension == "jpg" && ($0.lastPathComponent.hasPrefix("DailyVlog_") ||
+                $0.lastPathComponent.hasPrefix("AppCam_"))
+        }.sorted {
+            $0.lastPathComponent.drop(while: { $0 != "_" }) > $1.lastPathComponent.drop(while: { $0 != "_" })
+        }
     }
 
     func capture(_ frame: PreviewFrame, using renderer: ImageRenderer, date: Date) async -> String {
         var urls = [URL]()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let prefix = "AppCam_\(Int(date.timeIntervalSince1970))_\(UUID().uuidString)"
+            let prefix = "DailyVlog_\(Int(date.timeIntervalSince1970))_\(UUID().uuidString)"
             for side in VideoSide.allCases {
                 let path = directory.appendingPathComponent(prefix + "_\(side.id).jpg")
                 let options: [CIImageRepresentationOption: Any] = [

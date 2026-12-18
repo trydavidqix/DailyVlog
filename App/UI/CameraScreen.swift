@@ -2,10 +2,10 @@ import SwiftUI
 import UIKit
 
 enum Palette {
-    static let base = Color(red: 0.036, green: 0.045, blue: 0.058)
+    static let base = Color.black
     static let panel = Color(red: 0.085, green: 0.102, blue: 0.119)
     static let mint = Color(red: 0.40, green: 0.95, blue: 0.81)
-    static let gold = Color(red: 1, green: 0.78, blue: 0.41)
+    static let gold = Color(red: 1, green: 0.84, blue: 0.08)
     static let recording = Color(red: 1, green: 0.28, blue: 0.29)
     static let secondary = Color(white: 0.73)
 }
@@ -77,40 +77,33 @@ struct CameraScreen: View {
             }
         }
         .sheet(isPresented: $model.libraryOpen, onDismiss: model.libraryDismissed) { LibraryScreen() }
-        .sheet(isPresented: $model.infoOpen) { CameraDetails(model: model) }
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
-            Button { model.infoOpen = true } label: { CameraMark().frame(width: 40, height: 44) }
-                .disabled(state.phase.isBusy).accessibilityLabel("Daily Vlog, informações e licenças")
-            Spacer(minLength: 0)
+        HStack(spacing: 4) {
+            Button { tuning = true } label: {
+                Image(systemName: "gearshape.fill").font(.title3).frame(width: 44, height: 44)
+            }.disabled(!state.phase.takesInput).accessibilityLabel("Definições")
+            Spacer(minLength: 2)
             Button { qualityOpen = true } label: {
-                HStack(spacing: 9) {
-                    ForEach(VideoSide.allCases) { side in
-                        let output = state.profile[side]
-                        HStack(spacing: 4) {
-                            Text(side.id).foregroundStyle(side == .horizontal ? Palette.gold : Palette.mint)
-                            Text(output.resolution.name)
-                            if state.kind == .video { Text(String(output.fps)).foregroundStyle(.secondary) }
+                VStack(spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text("Daily Vlog").font(.system(.headline, design: .rounded, weight: .bold))
+                        if state.phase == .ready {
+                            Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(Palette.gold)
                         }
                     }
-                    Image(systemName: "chevron.down").font(.caption2.weight(.bold))
-                }
-                .font(.system(.caption, design: .rounded, weight: .bold)).monospacedDigit()
-                .padding(.horizontal, 12).frame(height: 37)
-                .background(Palette.panel, in: Capsule())
-            }
-            .disabled(state.phase != .ready)
-            .accessibilityLabel("Configurar as saídas. \(state.profile.label)")
-            Spacer(minLength: 0)
-            Button { model.inset.toggle() } label: {
-                Image(systemName: model.inset ? "rectangle.split.2x1" : "pip")
-                    .font(.title3).frame(width: 40, height: 44)
-            }.accessibilityLabel(model.inset ? "Ecrã dividido" : "Imagem sobre imagem")
-            cameraMenu
-        }
-        .lineLimit(1).minimumScaleFactor(0.7)
+                    Text(state.profile.label).font(.system(size: 11, weight: .medium, design: .rounded))
+                        .monospacedDigit().foregroundStyle(Palette.secondary)
+                }.frame(minHeight: 44)
+            }.disabled(state.phase != .ready)
+                .accessibilityLabel("Configurar as saídas. \(state.profile.label)")
+            Spacer(minLength: 2)
+            Button { model.openLibrary() } label: {
+                Image(systemName: "folder").font(.title3).frame(width: 44, height: 44)
+            }.disabled(state.phase.isBusy || state.phase == .configuring)
+                .accessibilityIdentifier("library").accessibilityLabel("Biblioteca")
+        }.lineLimit(1).minimumScaleFactor(0.66)
     }
 
     private func lensTitle(_ lens: Lens) -> String {
@@ -139,7 +132,7 @@ struct CameraScreen: View {
             Image(systemName: state.route.isMulti ? "camera.on.rectangle.fill" : "camera.rotate")
                 .font(.title3).frame(width: 40, height: 44).foregroundStyle(Palette.mint)
         }
-        .disabled(state.phase != .ready)
+        .disabled(state.phase != .ready || state.capabilities.routes.count < 2)
         .accessibilityLabel("Selecionar câmara ou par de câmaras")
     }
 
@@ -151,40 +144,43 @@ struct CameraScreen: View {
     }
 
     private var toolStrip: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 3) {
+            Button { model.grid.toggle() } label: {
+                Image(systemName: "grid").foregroundStyle(model.grid ? Palette.gold : Color.white)
+                    .frame(width: 39, height: 42)
+            }.accessibilityLabel("Grelha de terços")
+            Button { model.engine?.assist(follow: !state.followEnabled) } label: {
+                Image(systemName: "person.crop.rectangle")
+                    .foregroundStyle(state.followEnabled ? Palette.gold : Color.white)
+                    .frame(width: 39, height: 42)
+            }.disabled(!state.phase.takesInput || state.conditions.load >= .serious)
+                .accessibilityLabel(state.followEnabled ? "Parar seguimento" : "Selecionar uma pessoa")
+            Spacer(minLength: 0)
             if !state.route.isMulti && state.route.primary != .front {
-                let lenses = state.capabilities.routes.filter { !$0.isMulti && $0.primary != .front }
-                ForEach(lenses) { route in
-                    lensButton(route, factor: 1, title: state.capabilities.lensNames[route.primary] ?? route.primary.name)
-                    if route.primary == .main && state.capabilities.zoom.contains(2) && state.route == .rear {
-                        lensButton(route, factor: 2, title: state.capabilities.native2x ? "2× S" : "2× D")
+                HStack(spacing: 1) {
+                    let lenses = state.capabilities.routes.filter { !$0.isMulti && $0.primary != .front }
+                    ForEach(lenses) { route in
+                        lensButton(route, factor: 1, title: state.capabilities.lensNames[route.primary] ?? route.primary.name)
+                        if route.primary == .main && state.capabilities.zoom.contains(2) && state.route == .rear {
+                            lensButton(route, factor: 2, title: state.capabilities.native2x ? "2×" : "2× D")
+                        }
                     }
-                }
+                }.padding(3).background(Palette.panel, in: Capsule())
             } else {
                 Text(state.route.label).font(.caption.weight(.medium)).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if state.profile.log { Text("LOG").font(.caption2.bold()).foregroundStyle(Palette.gold) }
-            else if state.kind == .video && state.profile.quality != .standard {
-                Text(state.profile.quality.title).font(.caption2.bold()).foregroundStyle(Palette.gold)
-            }
-            if state.capabilities.standard {
-                Button { model.engine?.select(stabilize: !state.controls.stabilize) } label: {
-                    Image(systemName: state.controls.stabilize ? "hand.raised.fill" : "hand.raised")
-                        .foregroundStyle(state.conditions.stabilized ? Palette.mint : .white).frame(width: 36, height: 40)
-                }.disabled(state.phase != .ready).accessibilityLabel("Estabilização padrão")
-                    .accessibilityValue(state.conditions.stabilized ? "Ativa" : "Inativa")
-            }
             if !state.route.isMulti && state.capabilities.routes.contains(CameraRoute(primary: .front)) {
                 Button {
                     model.engine?.select(route: state.route.primary == .front ? .rear : CameraRoute(primary: .front))
                 } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera.fill").frame(width: 38, height: 40)
+                    Image(systemName: "arrow.triangle.2.circlepath.camera.fill").frame(width: 38, height: 42)
                 }.disabled(state.phase != .ready).accessibilityLabel("Alternar entre frontal e traseira")
             }
+            cameraMenu
         }
-        .frame(height: 40)
-        .minimumScaleFactor(0.7)
+        .frame(height: 42)
+        .minimumScaleFactor(0.65)
     }
 
     private func lensButton(_ route: CameraRoute, factor: Double, title: String) -> some View {
@@ -194,9 +190,9 @@ struct CameraScreen: View {
             else { model.engine?.select(route: route) }
         } label: {
             Text(title).font(.system(.caption, design: .rounded, weight: .semibold)).lineLimit(1)
-                .padding(.horizontal, 6).frame(minWidth: 39, minHeight: 34)
-                .foregroundStyle(active ? Color.black : Color.white)
-                .background(active ? Palette.mint : Palette.panel, in: Capsule())
+                .padding(.horizontal, 4).frame(minWidth: 31, minHeight: 33)
+                .foregroundStyle(active ? Palette.gold : Color.white)
+                .overlay { Capsule().stroke(active ? Palette.gold : .clear, lineWidth: 1.6) }
         }
         .disabled(!state.phase.takesInput || (state.phase != .ready && route != state.route))
         .accessibilityLabel(factor == 2 ? (state.capabilities.native2x ? "2× recorte do sensor" : "2× zoom digital") : lensTitle(route.primary))
@@ -236,7 +232,7 @@ struct CameraScreen: View {
                         .monospacedDigit()
                 }
                 if !state.phase.isBusy && !wide {
-                    Text(state.sourceSize ?? state.route.label)
+                    Text(state.followEnabled ? "Toca numa pessoa" : state.route.label)
                         .font(.caption.monospacedDigit()).foregroundStyle(Palette.secondary)
                 }
             }.lineLimit(1).minimumScaleFactor(0.8)
@@ -271,22 +267,26 @@ struct CameraScreen: View {
                         pane(.vertical).frame(width: height * 9 / 16, height: height)
                     }.frame(width: w, height: h)
                 } else {
-                    let top = max(1, min(w * 9 / 16, (h - 12) * 0.44))
-                    let bottom = max(1, min(h - 12 - top, w * 0.57 * 16 / 9))
-                    VStack(spacing: 12) {
-                        pane(.horizontal).frame(width: top * 16 / 9, height: top)
-                        HStack(spacing: 12) {
-                            pane(.vertical).frame(width: bottom * 9 / 16, height: bottom)
-                            MonitorPanel(model: model)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: bottom)
-                        }
+                    let bottom = max(1, min(w * 9 / 16, (h - 10) * 0.40))
+                    let top = max(1, min(h - 10 - bottom, (w - 134) * 16 / 9))
+                    let sideSpace = max(1, (w - top * 9 / 16 - 12) / 2)
+                    VStack(spacing: 10) {
+                        HStack(spacing: 6) {
+                            if state.kind == .video && top > 115 {
+                                SoundColumn(state: state).frame(width: sideSpace, height: top * 0.78)
+                            } else { Color.clear.frame(width: sideSpace) }
+                            pane(.vertical).frame(width: top * 9 / 16, height: top)
+                            if top > 147 {
+                                SceneColumn(state: state).frame(width: sideSpace, height: top)
+                            } else { Color.clear.frame(width: sideSpace) }
+                        }.frame(height: top)
+                        pane(.horizontal).frame(width: bottom * 16 / 9, height: bottom)
                     }.frame(width: w, height: h)
                 }
             }
-            if wide || model.inset {
+            if wide || model.inset || state.phase.isBusy {
                 HStack(spacing: 12) {
-                    if state.kind == .video { Meter(state: state).frame(maxWidth: 90) }
+                    if state.kind == .video && (wide || model.inset) { Meter(state: state).frame(maxWidth: 90) }
                     Label(state.conditions.caption, systemImage: "thermometer.medium")
                     if let space = state.conditions.availableBytes {
                         Label(ByteCountFormatter.string(fromByteCount: space, countStyle: .file), systemImage: "internaldrive")
@@ -314,7 +314,7 @@ struct CameraScreen: View {
                     }
                     .padding(10)
                     .background(Palette.panel, in: RoundedRectangle(cornerRadius: 14))
-                }
+                }.disabled(state.message == nil)
             } else if wide, let scaled = state.scaledSide {
                 Text("\(scaled.label) ampliado · \(state.profile.label) FPS")
                     .font(.caption).foregroundStyle(Palette.gold)
@@ -334,41 +334,50 @@ struct CameraScreen: View {
         Viewfinder(model: model, side: side)
     }
 
+    private func modeButton(_ kind: CaptureKind) -> some View {
+        Button {
+            if kind != state.kind { model.engine?.select(kind: kind) }
+        } label: {
+            VStack(spacing: 6) {
+                Text(kind.rawValue.uppercased())
+                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .foregroundStyle(state.kind == kind ? Palette.gold : Palette.secondary)
+                Capsule().fill(state.kind == kind ? Palette.gold : .clear).frame(width: 40, height: 3)
+            }.frame(width: 74, height: 52)
+        }
+        .accessibilityAddTraits(state.kind == kind ? .isSelected : [])
+        .allowsHitTesting(kind != state.kind)
+        .disabled(state.phase != .ready)
+    }
+
     private func dock(vertical: Bool) -> some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 12))
-        let dock = vertical ? AnyLayout(HStackLayout(spacing: 2)) : AnyLayout(VStackLayout(spacing: 1))
-        let modes = vertical ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 20))
-        return dock {
-            modes {
-                ForEach(CaptureKind.allCases) { kind in
-                    Button { if state.kind != kind { model.engine?.select(kind: kind) } } label: {
-                        Text(kind.rawValue.uppercased())
-                            .font(.system(.caption, design: .rounded, weight: .bold))
-                            .foregroundStyle(state.kind == kind ? Palette.gold : Palette.secondary)
-                            .padding(.horizontal, 5).frame(minHeight: 32)
-                    }.disabled(state.phase != .ready)
-                }
-            }
-            layout {
-            Button { tuning = false; model.openLibrary() } label: {
-                dockIcon("rectangle.stack.fill", caption: "Biblioteca")
-            }
-            .disabled(state.phase.isBusy).opacity(state.phase.isBusy ? 0.4 : 1)
-            .accessibilityIdentifier("library")
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Spacer(minLength: 0)
+            if state.phase.canStop {
+                let paused = state.phase == .paused
+                Button { model.engine?.togglePause() } label: {
+                    dockIcon(paused ? "play.fill" : "pause.fill", caption: paused ? "Retomar" : "Pausa")
+                }.disabled(state.phase != .recording && !paused)
+            } else { modeButton(.video) }
             Spacer(minLength: 0)
             RecordButton(state: state) {
                 tuning = false
                 model.toggleRecording()
             }
             Spacer(minLength: 0)
-            Button { tuning.toggle() } label: {
-                dockIcon("slider.horizontal.3", caption: "Ajustar")
-            }
-            .disabled(!state.phase.takesInput)
-            .accessibilityIdentifier("controls")
+            if state.phase.canStop {
+                Button { model.zebra.toggle() } label: {
+                    dockIcon("circle.lefthalf.filled", caption: "Zebra")
+                        .foregroundStyle(model.zebra ? Palette.gold : .white)
+                }
+                .disabled(state.conditions.load >= .serious)
+                .accessibilityLabel("Zebra de exposição")
+                .accessibilityValue(model.zebra ? "Ativa" : "Inativa")
+            } else { modeButton(.photo) }
+            Spacer(minLength: 0)
         }
-            .frame(width: vertical ? 80 : nil, height: vertical ? nil : 80)
-        }
+        .frame(width: vertical ? 80 : nil, height: vertical ? nil : 80)
     }
 
     private func dockIcon(_ symbol: String, caption: String) -> some View {

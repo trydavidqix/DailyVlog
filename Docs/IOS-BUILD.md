@@ -1,8 +1,24 @@
-# Compilação iOS de 13 de dezembro de 2026
+# Daily Vlog · Compilação iOS
+
+## Versão 0.3.0 · Build 9
+
+A compilação local usa Xcode 26.3 e o SDK 26.2. Abre `AppCam.xcodeproj` no Mac e confirma o esquema `AppCam`. O identificador `dev.appcam.ios` e a equipa de assinatura têm de coincidir com a instalação existente. A atualização é feita diretamente sobre a versão instalada. Não desinstales a app para corrigir uma assinatura.
+
+```bash
+swift test
+bash Scripts/test-simulator.sh
+bash Scripts/build-ipa.sh
+```
+
+O último comando cria uma pasta temporária e imprime o caminho do IPA Release sem assinatura. O [validador](../Scripts/verify-ipa.py) verifica a estrutura, a plataforma iOS, a arquitetura arm64, o nome, o ícone, as licenças e o manifesto de privacidade. Confirma também o SHA-256 após cada transferência. Para evitar substituir artefactos, usa uma pasta `RUNNER_TEMP` nova em cada compilação.
+
+No Mac, assina uma cópia com a identidade Apple Development do Porta-chaves e um perfil compatível com o iPhone. Confirma os direitos, a validade e a integridade com `codesign --verify --deep --strict`. Guarda a assinatura e os registos identificáveis apenas no Mac. A [validação atual](VALIDATION-0.3.md) distingue a compilação, a instalação e os ensaios físicos.
+
+## Histórico · 13 de dezembro de 2026
 
 ## IPA para iPhone
 
-A [primeira execução manual](https://github.com/trydavidqix/AppCam/actions/runs/49125191090) compilou a [revisão 582ee90](https://github.com/trydavidqix/AppCam/commit/582ee9058fcac8a8150c82c19e230c8aaa6dfb0b) em Release. O ficheiro está guardado localmente em `Builds/AppCam-unsigned.ipa`, ao lado da pasta do projeto. Requer assinatura e um perfil de aprovisionamento compatível para instalação. Não foram usados certificados nem foi efetuada instalação.
+A [primeira execução manual](https://github.com/trydavidqix/DailyVlog/actions/runs/49125191090) compilou a [revisão 582ee90](https://github.com/trydavidqix/DailyVlog/commit/582ee9058fcac8a8150c82c19e230c8aaa6dfb0b) em Release. O ficheiro está guardado localmente em `Builds/AppCam-unsigned.ipa`, ao lado da pasta do projeto. Requer assinatura e um perfil de aprovisionamento compatível para instalação. Não foram usados certificados nem foi efetuada instalação.
 
 | Campo | Resultado |
 | --- | --- |
