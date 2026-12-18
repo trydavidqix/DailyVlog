@@ -71,6 +71,8 @@ final class PairRecorder {
     }
 
     var hasVideo: Bool { segment.pairs > 0 }
+    /// No frame is rendering on the GPU. Tests pace on this.
+    var gpuIdle: Bool { inFlight == 0 }
     var hasAudio: Bool { audio.writtenUntil != nil }
 
     func cameraDrop(discontinuity: Bool) {
