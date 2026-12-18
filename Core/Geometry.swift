@@ -92,3 +92,39 @@ public enum CropGeometry {
         min(max(value, lo), max(lo, hi))
     }
 }
+
+/// Picture-in-picture placement for combining two framings into one movie.
+/// Upper-left origin, pixels, as AVFoundation layer instructions expect.
+struct CombineLayout: Equatable, Sendable {
+    struct Window: Equatable, Sendable {
+        let scale: Double
+        let origin: Point2
+        let size: Size2
+    }
+
+    let render: Size2
+    let window: Window?
+
+    /// On a landscape frame the inset is 42% of the frame height; on a portrait
+    /// frame it is 67% of the frame width. It sits in the upper right corner with
+    /// a margin of 3% of the short side. Render sizes are even.
+    init(main: Size2, inset: Size2, coverage: Double = 0.42, portraitCoverage: Double = 0.67, margin: Double = 0.03) {
+        let width = (main.width / 2).rounded(.down) * 2, height = (main.height / 2).rounded(.down) * 2
+        render = Size2(width, height)
+        guard main.isValid, inset.isValid, render.isValid, coverage > 0, coverage < 1,
+              portraitCoverage > 0, portraitCoverage < 1 else {
+            window = nil
+            return
+        }
+        let short = min(width, height)
+        let landscape = width >= height
+        let scale = landscape ? height * coverage / inset.height : width * portraitCoverage / inset.width
+        let size = Size2(inset.width * scale, inset.height * scale)
+        let gap = short * margin
+        guard size.width + 2 * gap <= width, size.height + 2 * gap <= height else {
+            window = nil
+            return
+        }
+        window = Window(scale: scale, origin: Point2(width - size.width - gap, gap), size: size)
+    }
+}

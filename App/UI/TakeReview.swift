@@ -23,6 +23,7 @@ struct TakeReview: View {
     @State private var confirmDelete = false
     @State private var shared: [URL] = []
     @State private var observer: Any?
+    @State private var chooseLayout = false
 
     private var parts: [Segment] {
         library.segments.filter { $0.id.take == take }.sorted { $0.id.number < $1.id.number }
@@ -221,15 +222,55 @@ struct TakeReview: View {
                     Label("Enviar", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity, minHeight: 44)
                 }.buttonStyle(.borderedProminent)
             }
+            if canCombine(segment) {
+                Button { chooseLayout = true } label: {
+                    Label("Combinar", systemImage: "rectangle.on.rectangle").frame(maxWidth: .infinity, minHeight: 44)
+                }.buttonStyle(.bordered)
+            }
             Button { Task { await saveToPhotos(segment) } } label: {
                 Label("Salvar", systemImage: "photo.badge.plus").frame(maxWidth: .infinity, minHeight: 44)
             }.buttonStyle(.borderedProminent)
         }
         .disabled(working || library.busy)
         .overlay { if working { ProgressView() } }
+        .labelStyle(VerticalLabel())
+        .confirmationDialog("Combinar os dois vídeos num só", isPresented: $chooseLayout, titleVisibility: .visible) {
+            ForEach(CombineExport.Layout.allCases) { layout in
+                Button(layout.title) { Task { await combine(segment, layout: layout) } }
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text(trimmed ? "Usa o corte escolhido e o som do vídeo horizontal." : "Usa o som do vídeo horizontal.")
+        }
         .onChange(of: start) { shared = [] }
         .onChange(of: end) { shared = [] }
         .onChange(of: part) { shared = [] }
+    }
+
+    /// Two cameras only: one camera gives two crops of the same image.
+    /// Apple Log is excluded because the combined movie is rendered in SDR.
+    private func canCombine(_ segment: Segment) -> Bool {
+        segment.cameraMode?.contains(" + ") == true && segment.profile?.log != true &&
+            VideoSide.allCases.allSatisfy { segment.playable.contains($0) }
+    }
+
+    private func combine(_ segment: Segment, layout: CombineExport.Layout) async {
+        working = true
+        defer { working = false }
+        let name = (projects.book.entry(take).map { ProjectBook.takeLabel($0.number).replacingOccurrences(of: " ", with: "_") }
+            ?? segment.id.name) + "_\(segment.id.number)_Combinado"
+        do {
+            let url = try await CombineExport.export(horizontal: SegmentFiles.url(segment.id, .horizontal),
+                                                     vertical: SegmentFiles.url(segment.id, .vertical),
+                                                     trim: trimmed ? ProjectBook.Trim(start: start, end: end) : nil,
+                                                     layout: layout, name: name)
+            shared = [url]
+            if await library.save(copy: url, created: segment.created) {
+                library.message = "Vídeo combinado guardado em Fotos. Usa Enviar para o partilhar."
+            }
+        } catch {
+            library.message = error.localizedDescription
+        }
     }
 
     /// Originals when uncut, otherwise passthrough copies of the chosen range.
@@ -374,4 +415,14 @@ struct TakeReviewSheet: View {
     @StateObject private var library = MediaLibrary()
 
     var body: some View { TakeReview(take: take, library: library) }
+}
+
+/// Icon above a short title, so four actions fit on a phone.
+private struct VerticalLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(spacing: 3) {
+            configuration.icon.font(.body)
+            configuration.title.font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
+        }
+    }
 }

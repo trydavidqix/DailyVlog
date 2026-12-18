@@ -167,7 +167,14 @@ struct LibraryScreen: View {
                     .font(.title3).foregroundStyle(selected.contains(take) ? Palette.mint : Palette.secondary)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.map { ProjectBook.takeLabel($0.number) } ?? "Take anterior").font(.headline)
+                HStack(spacing: 6) {
+                    Text(entry.map { ProjectBook.takeLabel($0.number) } ?? "Take anterior").font(.headline)
+                    if let speed = parts.first?.timelapse {
+                        Text(TimelapseClock.label(speed)).font(.caption2.bold())
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Palette.gold.opacity(0.25), in: Capsule()).foregroundStyle(Palette.gold)
+                    }
+                }
                 Text(entry.flatMap { e in
                         projects.book.project(of: e.scene).flatMap { p in
                             projects.book.scene(e.scene).map { "\(p.name) / \($0.name)" } }

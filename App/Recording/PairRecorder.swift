@@ -34,7 +34,7 @@ final class PairRecorder {
 
     init(key: SegmentKey, directory: URL, profile: CaptureProfile,
          firstAudio: CMSampleBuffer, renderer: ImageRenderer, queue: DispatchQueue,
-         live: Bool = false, cameraMode: String? = nil, useCompression: Bool? = nil,
+         live: Bool = false, cameraMode: String? = nil, timelapse: Int? = nil, useCompression: Bool? = nil,
          enhanceVoice: Bool = false, onFailure: ((Error) -> Void)? = nil) throws {
         self.onFailure = onFailure
         self.renderer = renderer
@@ -43,6 +43,7 @@ final class PairRecorder {
         firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(firstAudio)
         segment = Segment(id: key, created: Date(), profile: profile)
         segment.cameraMode = cameraMode
+        segment.timelapse = timelapse
         let format = try MicrophoneFormat(firstAudio)
         voice = try enhanceVoice ? VoiceProcessor(format) : nil
         var audio = AudioPipeline(format: format)

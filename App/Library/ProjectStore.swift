@@ -101,3 +101,91 @@ enum TrimExport {
         return output
     }
 }
+
+/// Combines the two framings of a two-camera take into one movie: one framing
+/// fills the frame and the other sits in a corner window. Originals stay intact.
+enum CombineExport {
+    enum Layout: String, CaseIterable, Identifiable {
+        case horizontalMain, verticalMain
+        var id: String { rawValue }
+        var title: String {
+            self == .horizontalMain ? "Horizontal com o vertical em janela" : "Vertical com o horizontal em janela"
+        }
+    }
+
+    static func export(horizontal: URL, vertical: URL, trim: ProjectBook.Trim?, layout: Layout,
+                       name: String) async throws -> URL {
+        let failure = RecordingError.storage("Não foi possível combinar os dois vídeos.")
+        let h = AVURLAsset(url: horizontal), v = AVURLAsset(url: vertical)
+        guard let hTrack = try await h.loadTracks(withMediaType: .video).first,
+              let vTrack = try await v.loadTracks(withMediaType: .video).first else { throw failure }
+        // Video ranges, not asset durations: the soundtrack can outlast the last image.
+        let total = CMTimeMinimum(try await hTrack.load(.timeRange).end, try await vTrack.load(.timeRange).end)
+        guard total.isNumeric, total.seconds > 0.1 else { throw failure }
+        var range = CMTimeRange(start: .zero, duration: total)
+        if let trim {
+            guard let cut = trim.clamped(to: total.seconds) else {
+                throw RecordingError.storage("O intervalo escolhido é demasiado curto.")
+            }
+            range = CMTimeRange(start: CMTime(seconds: cut.start, preferredTimescale: 600),
+                                end: CMTime(seconds: cut.end, preferredTimescale: 600))
+        }
+        let composition = AVMutableComposition()
+        guard let hTarget = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let vTarget = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw failure }
+        try hTarget.insertTimeRange(range, of: hTrack, at: .zero)
+        try vTarget.insertTimeRange(range, of: vTrack, at: .zero)
+        // Both files carry the same microphone. Use one soundtrack.
+        if let sound = try await h.loadTracks(withMediaType: .audio).first,
+           let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try target.insertTimeRange(range, of: sound, at: .zero)
+        }
+        let hSize = try await hTrack.load(.naturalSize), vSize = try await vTrack.load(.naturalSize)
+        let rate = try await hTrack.load(.nominalFrameRate)
+        let main = layout == .horizontalMain ? hTarget : vTarget
+        let inset = layout == .horizontalMain ? vTarget : hTarget
+        let mainSize = layout == .horizontalMain ? hSize : vSize
+        let insetSize = layout == .horizontalMain ? vSize : hSize
+        let plan = CombineLayout(main: Size2(Double(mainSize.width), Double(mainSize.height)),
+                                 inset: Size2(Double(insetSize.width), Double(insetSize.height)))
+        guard let window = plan.window else { throw failure }
+
+        let top = AVMutableVideoCompositionLayerInstruction(assetTrack: inset)
+        top.setTransform(CGAffineTransform(a: window.scale, b: 0, c: 0, d: window.scale,
+                                           tx: window.origin.x, ty: window.origin.y), at: .zero)
+        let bottom = AVMutableVideoCompositionLayerInstruction(assetTrack: main)
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: range.duration)
+        instruction.layerInstructions = [top, bottom]
+        let video = AVMutableVideoComposition()
+        video.renderSize = CGSize(width: plan.render.width, height: plan.render.height)
+        let fps = rate.isFinite && rate >= 1 ? Int32(rate.rounded()) : 30
+        video.frameDuration = CMTime(value: 1, timescale: fps)
+        video.instructions = [instruction]
+
+        try FileManager.default.createDirectory(at: TrimExport.folder, withIntermediateDirectories: true)
+        let output = TrimExport.folder.appendingPathComponent(name).appendingPathExtension("mov")
+        try? FileManager.default.removeItem(at: output)
+        let bytes = [horizontal, vertical].compactMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+            .reduce(Int64(0)) { $0 + Int64($1) }
+        let share = range.duration.seconds / max(total.seconds, 0.1)
+        if let free = Conditions.freeSpace(), free < Int64(Double(bytes) * share) + 100_000_000 {
+            throw RecordingError.storage("Espaço insuficiente para combinar os vídeos.")
+        }
+        let presets = AVAssetExportSession.exportPresets(compatibleWith: composition)
+        let preset = presets.contains(AVAssetExportPresetHEVCHighestQuality) ?
+            AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
+        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else { throw failure }
+        session.videoComposition = video
+        if #available(iOS 18, *) {
+            try await session.export(to: output, as: .mov)
+        } else {
+            session.outputURL = output
+            session.outputFileType = .mov
+            await session.export()
+            guard session.status == .completed else { throw session.error ?? failure }
+        }
+        return output
+    }
+}

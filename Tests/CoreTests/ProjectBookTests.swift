@@ -127,3 +127,58 @@ final class ProjectBookTests: XCTestCase {
         XCTAssertEqual(my.z, py.z, accuracy: 1e-6)
     }
 }
+
+final class TimelapseAndCombineTests: XCTestCase {
+    func testTimelapseKeepsOneFramePerSpeedOnAnExactOutputCadence() {
+        var clock = TimelapseClock(speed: 30, fps: 30)
+        var kept: [Int] = []
+        // Ten real seconds at 30 FPS with a little capture jitter.
+        for index in 0..<300 {
+            let jitter = index % 3 == 0 ? 0.004 : -0.003
+            if let output = clock.admit(real: 100 + Double(index) / 30 + jitter) { kept.append(output) }
+        }
+        XCTAssertEqual(kept, Array(0..<10), "One output frame per real second at 30x")
+        XCTAssertEqual(clock.origin ?? 0, 100.004, accuracy: 1e-9)
+        XCTAssertEqual(clock.outputEnd ?? 0, 100.004 + 10.0 / 30, accuracy: 1e-9)
+        XCTAssertEqual(clock.stallLimit, 5.5, accuracy: 1e-9)
+        XCTAssertEqual(clock.startAllowance, 4, accuracy: 1e-9)
+        XCTAssertEqual(TimelapseClock.label(30), "TL · 30x")
+    }
+
+    func testTimelapseDoesNotDriftOverAnHour() {
+        var clock = TimelapseClock(speed: 60, fps: 30)
+        var count = 0
+        for index in 0..<(3600 * 30) where clock.admit(real: Double(index) / 30) != nil { count += 1 }
+        XCTAssertEqual(count, 1800, "One hour at 60x gives one minute at 30 FPS")
+    }
+
+    func testTimelapseAudioStopsShortlyAfterTheLastFrame() {
+        var clock = TimelapseClock(speed: 10, fps: 30)
+        XCTAssertTrue(clock.acceptsAudio(at: 5), "Audio may open the file before the first frame")
+        XCTAssertEqual(clock.admit(real: 5.01), 0)
+        let end = 5.01 + 1.0 / 30
+        XCTAssertTrue(clock.acceptsAudio(at: end + 0.09))
+        XCTAssertFalse(clock.acceptsAudio(at: end + 0.1))
+        XCTAssertFalse(clock.acceptsAudio(at: .nan))
+        XCTAssertNil(clock.admit(real: .infinity))
+        XCTAssertEqual(TimelapseClock(speed: 0, fps: 0).speed, 2)
+    }
+
+    func testCombineLayoutPlacesTheInsetInsideTheFrame() throws {
+        let landscape = CombineLayout(main: Size2(1920, 1080), inset: Size2(1080, 1920))
+        let a = try XCTUnwrap(landscape.window)
+        XCTAssertEqual(landscape.render, Size2(1920, 1080))
+        XCTAssertEqual(a.size.height, 1080 * 0.42, accuracy: 1e-9)
+        XCTAssertEqual(a.origin.x + a.size.width, 1920 - 1080 * 0.03, accuracy: 1e-9)
+        XCTAssertEqual(a.origin.y, 1080 * 0.03, accuracy: 1e-9)
+
+        let portrait = CombineLayout(main: Size2(1081, 1921), inset: Size2(3840, 2160))
+        let b = try XCTUnwrap(portrait.window)
+        XCTAssertEqual(portrait.render, Size2(1080, 1920), "Render sizes are even")
+        XCTAssertEqual(b.size.width, 1080 * 0.67, accuracy: 1e-9)
+        XCTAssertLessThanOrEqual(b.origin.x + b.size.width, 1080)
+        XCTAssertGreaterThan(b.origin.x, 0)
+
+        XCTAssertNil(CombineLayout(main: Size2(0, 0), inset: Size2(10, 10)).window)
+    }
+}

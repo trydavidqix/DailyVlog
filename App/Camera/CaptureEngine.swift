@@ -42,6 +42,13 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     private var pendingStill = false
     private var lastMeterAt = -1.0
     private var clipUntil = -1.0
+    /// Active only while a timelapse recorder exists. Reset for every part.
+    private var retimer: TimelapseClock?
+    private var lapseOrigin: CMTime?
+    /// The recorder ignores images before its first audio packet. Skip them before
+    /// the clock so the first kept frame is one the recorder accepts.
+    private var lapseFloor: CMTime?
+    private var silentCursor: CMTime?
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var pendingPoll = false
@@ -272,6 +279,41 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         }
     }
 
+    /// Only between takes: a speed change mid-take would mix two time scales.
+    func timelapse(_ speed: Int?) {
+        samples.async { [self] in
+            guard state.phase == .ready, take == nil else { return }
+            state.timelapse = speed.flatMap { TimelapseClock.speeds.contains($0) ? $0 : nil }
+            publish()
+        }
+    }
+
+    /// Exact packet duration in samples, on the packet's own epoch.
+    private static func length(_ packet: CMSampleBuffer) -> CMTime {
+        let rate = CMSampleBufferGetFormatDescription(packet)
+            .flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate } ?? 48_000
+        let scale = CMTimeScale(rate.isFinite && rate >= 8_000 ? rate : 48_000)
+        return CMTime(value: Int64(CMSampleBufferGetNumSamples(packet)), timescale: scale, flags: .valid,
+                      epoch: CMSampleBufferGetPresentationTimeStamp(packet).epoch)
+    }
+
+    /// Same pixels and crops on the timelapse clock. The second camera keeps its
+    /// small real offset from the first, bounded inside one output frame.
+    private static func retimed(_ pair: SensorPair, at output: CMTime, step: Double) -> SensorPair {
+        func moved(_ frame: SensorFrame, to time: CMTime) -> SensorFrame {
+            SensorFrame(pixel: frame.pixel, pts: time, rotation: frame.rotation, plan: frame.plan, denoise: frame.denoise)
+        }
+        let second = pair.second.map { other -> SensorFrame in
+            let delta = CMTimeSubtract(other.pts, pair.first.pts).seconds
+            let bounded = delta.isFinite ? min(max(delta, 0), 0.4 * step) : 0
+            let shift = CMTime(value: Int64((bounded * Double(output.timescale)).rounded()), timescale: output.timescale,
+                               flags: .valid, epoch: output.epoch)
+            return moved(other, to: CMTimeAdd(output, shift))
+        }
+        return SensorPair(first: moved(pair.first, to: output), second: second,
+                          adjustments: pair.adjustments, noiseStrength: pair.noiseStrength)
+    }
+
     func record() {
         samples.async { [self] in
             guard state.kind == .video, state.canStart, take == nil, !configuring else { return }
@@ -295,7 +337,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
 
     func togglePause() {
         samples.async { [self] in
-            guard let recorder, let key = take?.key, !recorder.draining else { return }
+            guard let recorder, let key = take?.key, !recorder.draining, retimer == nil else { return }
             if state.phase == .recording {
                 state.phase = .pausing
                 matcher = FrameMatcher()
@@ -522,15 +564,31 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                         receipt.reason = "Tomada interrompida. A verificar os fragmentos disponíveis."
                         try SegmentFiles.persist(receipt)
                     }
+                    let lapse = trial == nil ? state.timelapse.map { TimelapseClock(speed: $0, fps: state.profile.fps) } : nil
+                    // A timelapse opens on silence too: the take carries no live sound.
+                    let opening = try lapse == nil ? sampleBuffer :
+                        AudioPipeline.silent(like: sampleBuffer, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
                     let current = try PairRecorder(key: take.key, directory: directory, profile: state.profile,
-                        firstAudio: sampleBuffer, renderer: renderer, queue: samples, live: true,
-                        cameraMode: state.route.label, enhanceVoice: state.controls.voiceEnhancement, onFailure: { [weak self] error in self?.handle(error) })
+                        firstAudio: opening, renderer: renderer, queue: samples, live: true,
+                        cameraMode: state.route.label, timelapse: lapse?.speed, enhanceVoice: state.controls.voiceEnhancement, onFailure: { [weak self] error in self?.handle(error) })
                     current.onCommit = { [weak self] in
                         guard let self else { return }
                         self.lastPairAt = self.now
                         self.confirmStartIfReady()
                     }
+                    retimer = lapse
+                    lapseOrigin = nil
+                    lapseFloor = lapse == nil ? nil : CMSampleBufferGetPresentationTimeStamp(opening)
+                    silentCursor = lapse == nil ? nil : CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(opening),
+                        Self.length(opening))
                     recorder = current
+                } else if let lapse = retimer, let recorder {
+                    // Contiguous silence: each start is the previous end, so no gap is counted.
+                    let start = silentCursor ?? CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                    if lapse.acceptsAudio(at: start.seconds) {
+                        try recorder.receiveAudio(AudioPipeline.silent(like: sampleBuffer, at: start))
+                        silentCursor = CMTimeAdd(start, Self.length(sampleBuffer))
+                    }
                 } else {
                     try recorder?.receiveAudio(sampleBuffer)
                 }
@@ -584,7 +642,25 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             }
             compose(&pair, time: time, analyze: show)
             lastFrameAt = time
-            if writing { try recorder?.receiveSensors(pair) }
+            if writing {
+                if var lapse = retimer {
+                    let real = pair.first.pts
+                    let earliest = pair.second.map { min(real, $0.pts) } ?? real
+                    if let floor = lapseFloor, CMTimeCompare(earliest, floor) < 0 {
+                        // Not yet covered by audio. The recorder would drop it silently.
+                    } else if let index = lapse.admit(real: real.seconds) {
+                        let origin = lapseOrigin ?? real
+                        lapseOrigin = origin
+                        // Same epoch as the capture clock. Core Media may round below 1 ns.
+                        let output = CMTimeAdd(origin, CMTime(value: Int64(index), timescale: CMTimeScale(lapse.fps),
+                                                              flags: .valid, epoch: origin.epoch))
+                        try recorder?.receiveSensors(Self.retimed(pair, at: output, step: lapse.frameStep))
+                    }
+                    retimer = lapse
+                } else {
+                    try recorder?.receiveSensors(pair)
+                }
+            }
             if show || pendingStill {
                 let frame = try renderer.preview(pair, profile: state.profile)
                 state.sourceSize = [pair.first, pair.second].compactMap { $0 }.map {
@@ -759,6 +835,10 @@ private extension CaptureEngine {
         guard let recorder else { afterClose(nil); return }
         recorder.finish(reason: reason, problem: problem) { [self] segment in
             self.recorder = nil
+            self.retimer = nil
+            self.lapseOrigin = nil
+            self.lapseFloor = nil
+            self.silentCursor = nil
             afterClose(segment)
         }
     }
@@ -958,12 +1038,13 @@ private extension CaptureEngine {
             state.horizontalFPS = segment.effectiveHorizontalFPS
             state.verticalFPS = segment.effectiveVerticalFPS
             state.lossDetail = "Sensor \(segment.sensorLosses) · GPU \(segment.droppedByGPU ?? 0) · Encoder \(segment.droppedByEncoder ?? 0)"
-            if state.phase == .recording {
+            // A timelapse admits 1 of N pairs by design; real-time throughput does not apply.
+            if state.phase == .recording && retimer == nil {
                 overloaded = monitor.observe(seconds: time, accepted: segment.pairs,
                                              dropped: segment.lossCount, fps: state.profile.fps)
             }
         }
-        if state.phase == .arming && time - startedAt > 3 {
+        if state.phase == .arming && time - startedAt > 3 + (retimer?.startAllowance ?? 0) {
             if recorder?.hasVideo == true || !state.audioReady {
                 close(problem: "O som do microfone não arrancou.")
             } else { handle(RecordingError.capacity("Os dois codificadores não arrancaram a tempo.")) }
@@ -973,7 +1054,7 @@ private extension CaptureEngine {
             close(problem: "O microfone deixou de entregar som.")
             return
         }
-        if state.phase == .recording && time - lastPairAt > 1.5 { overloaded = true }
+        if state.phase == .recording && time - lastPairAt > (retimer?.stallLimit ?? 1.5) { overloaded = true }
         if let trial, state.phase == .recording && state.elapsed >= Double(trial.seconds) {
             close()
             return

@@ -110,6 +110,10 @@ struct CameraScreen: View {
                         .monospacedDigit().foregroundStyle(Palette.secondary)
                     Text(takeTitle).font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(state.take == nil ? Palette.secondary : Palette.recording)
+                    if let speed = state.timelapse {
+                        Text("TIMELAPSE ATIVO · \(speed)x").font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(Palette.gold)
+                    }
                 }.frame(minHeight: 44)
             }.disabled(state.phase != .ready)
                 .accessibilityLabel("Configurar as saídas. \(state.profile.label). \(takeTitle)")
@@ -387,7 +391,7 @@ struct CameraScreen: View {
                 let paused = state.phase == .paused
                 Button { model.engine?.togglePause() } label: {
                     dockIcon(paused ? "play.fill" : "pause.fill", caption: paused ? "Retomar" : "Pausa")
-                }.disabled(state.phase != .recording && !paused)
+                }.disabled((state.phase != .recording && !paused) || state.timelapse != nil)
             } else { modeButton(.video) }
             Spacer(minLength: 0)
             RecordButton(state: state) {

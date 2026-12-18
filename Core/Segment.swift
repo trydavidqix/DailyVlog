@@ -82,6 +82,8 @@ struct Segment: Codable, Identifiable, Sendable {
     var issues: [String] = []
     var exported: [VideoSide: PhotoState] = [:]
     var inspected = false
+    /// Timelapse speed. Absent from receipts of normal recordings.
+    var timelapse: Int?
 
     var isComplete: Bool {
         inspected && pairs > 0 && soundPackets > 0 && issues.isEmpty &&

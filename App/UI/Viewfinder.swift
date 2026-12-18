@@ -342,6 +342,19 @@ struct CameraAdjustments: View {
                     }
                 }
                 Section {
+                    Toggle("Timelapse", isOn: Binding(get: { model.state.timelapse != nil },
+                        set: { model.engine?.timelapse($0 ? 30 : nil) }))
+                    if let speed = model.state.timelapse {
+                        Picker("Velocidade", selection: Binding(get: { speed },
+                            set: { model.engine?.timelapse($0) })) {
+                            ForEach(TimelapseClock.speeds, id: \.self) { Text("\($0)x").tag($0) }
+                        }
+                    }
+                } header: { Text("Timelapse") } footer: {
+                    Text("Comprime gravações longas em clipes curtos. Guarda 1 em cada N imagens nos dois vídeos, sem som e sem pausa. O contador mostra a duração do clipe final.")
+                }
+                .disabled(model.state.phase != .ready)
+                Section {
                     Toggle("Seguir pessoa", isOn: Binding(get: { model.state.followEnabled },
                         set: { model.engine?.assist(follow: $0) }))
                     if caps.standard {
