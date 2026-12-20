@@ -1,8 +1,16 @@
 # Daily Vlog roadmap
 
-[Capture pipeline](V0.3.0.md) · [Test evidence](VALIDATION-0.3.md)
+[Capture pipeline](V0.3.0.md) · [Latest device results](BUILD-24.md) · [Contributing](../CONTRIBUTING.md)
 
-## 0.3.0 · Current scope
+## Build 24 priorities
+
+1. **Audio at interruption.** Compare normal stop and app switching at 1080p30. Measure the final audio sample against the final video frame in each file. Reproduce the observed 78.78 ms shortfall and test a regression fix.
+2. **Front and rear endurance.** Compare a 30-minute run with the single-camera baseline on a supported iPhone. Report thermal state transitions, preview intervals, saved frame gaps and A/V offsets separately.
+3. **Photos delivery.** Check interruption recovery with add-only and denied permission. Confirm both originals remain available locally and retries do not duplicate either file.
+
+## Earlier 0.3.0 planning snapshot
+
+The table and device gates below record earlier targets. Use the build-specific logs for completed checks.
 
 | Area | Implementation | Acceptance evidence needed |
 | --- | --- | --- |

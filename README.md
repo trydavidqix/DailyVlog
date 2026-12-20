@@ -2,18 +2,25 @@
 
 <img src="Docs/Images/DailyVlog-Glass.png" width="104" alt="Daily Vlog app icon">
 
-**Record once. Keep two independent videos.** Daily Vlog captures a landscape 16:9 movie and a portrait 9:16 movie on iPhone. Both get the same microphone performance. No ads, subscriptions, watermarks, mandatory cloud services or automatic publishing.
+**One take, two independent videos.** Daily Vlog is an open-source iPhone camera built with SwiftUI and AVFoundation. Record landscape and portrait from one camera, or use the front and rear cameras together on supported devices. Each MOV gets the same microphone feed. Capture works locally without ads, subscriptions or watermarks.
 
-[Version 0.3.0 · build 24](Docs/BUILD-24.md) · [Capture pipeline](Docs/V0.3.0.md) · [Roadmap](Docs/ROADMAP.md) · [MIT license](LICENSE)
+[Build 24 results](Docs/BUILD-24.md) · [Documentation](Docs/README.md) · [Roadmap](Docs/ROADMAP.md) · [Contribute](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 <p align="center">
-  <img src="Docs/Images/DailyVlog-Interface.png" width="390" alt="Approved promotional artwork of the Daily Vlog dual-view camera">
-  <br><em>Promotional artwork. The controls available on an iPhone depend on its active cameras and formats.</em>
+  <img src="Docs/Preview/Flutuante.png" width="270" alt="Simulated camera preview with floating front view">
+  <img src="Docs/Preview/Dividida.png" width="270" alt="Simulated split camera preview">
+  <br><em>Interactive prototype with simulated camera inputs.</em>
 </p>
+
+## Explore the project
+
+- **Build on a Mac** with the [Xcode instructions](#build-and-test). Start at 1080p30 and calibrate before selecting higher frame rates.
+- **Test without an iPhone** using [synthetic recording pairs](Scripts/test-sync.py). The [test guide](CONTRIBUTING.md) explains how to reproduce missing frames, timing offsets and clipped audio.
+- **Follow a frame** from [capture](App/Camera/CaptureEngine.swift) through [composition](App/FramePipeline/ImagePipeline.swift) to [paired recording](App/Recording/PairRecorder.swift). The [Swift package](Package.swift) isolates device-independent logic.
 
 ## Try the new camera controls
 
-Open [the interactive preview](Docs/Preview/AppCam.html) offline. Select **Frente + atrás** and tap the layout button next to settings to switch between a floating selfie and a split screen. The preview simulates both cameras. See [validation and device checks](Docs/Preview/README.md).
+Download [the standalone HTML demo](https://raw.githubusercontent.com/trydavidqix/DailyVlog/main/Docs/Preview/AppCam.html) and open it locally in a browser. Select **Frente + atrás** and tap the layout button next to settings to switch between a floating selfie and a split screen. The preview simulates both cameras. See [validation and device checks](Docs/Preview/README.md).
 
 ## Make your first recording
 
@@ -35,7 +42,11 @@ Open [the interactive preview](Docs/Preview/AppCam.html) offline. Select **Frent
 
 The app offers compatible combinations of 24, 25, 30, 50 and 60 FPS. Lower-rate outputs use actual sensor samples. If load rises, the app can finish a pair and start a lighter one. A gap between parts is possible.
 
-**Measured on an iPhone 16 Pro running iOS 27.2.1.** Build 9 passed 12 physical checks with zero recorded losses. A 15-minute 4K + HD LT take delivered 53,983 frames per file at 59.975 FPS. The files used 27.96 GB. The phone was upright, so the 4K landscape output required upscaling. This test ran on external power. The owner ended the series before the 30-minute step. See [measurements and limitations](Docs/VALIDATION-0.3.md) and [earlier iPhone results](Docs/VALIDATION-0.2.0-7.md).
+## What has been measured?
+
+In the [build 24 device test](Docs/BUILD-24.md) on an iPhone 16 Pro, a single-camera 1080p30 take lasted 18 minutes 12.562 seconds. Each file contained 32,776 frames with matching presentation timestamps and no detected gaps. Both previews averaged 30 FPS with occasional intervals of up to 66.68 ms.
+
+**Known limitation.** Switching apps interrupted recording. Both audio tracks ended 78.78 ms before the video. Automatic delivery to Photos was unconfirmed. Front and rear capture was tested in short takes only. See the [open validation tasks](Docs/ROADMAP.md) and [earlier measurements](Docs/VALIDATION-0.3.md).
 
 ## Sound and privacy
 
@@ -45,7 +56,7 @@ Vision detection, subject association, audio processing and rendering run locall
 
 ## Build and test
 
-Use Xcode 26.3 or a compatible newer toolchain on macOS, with an iOS simulator. The deployment target is iOS 17. The internal project and scheme names remain `AppCam`. Keep `dev.appcam.ios` and the existing signing team for an in-place update.
+Use Xcode 26.3 or a compatible newer toolchain on macOS, with an iOS simulator. The deployment target is iOS 17. The internal project and scheme names remain `AppCam`. For a new device install, select your signing team and a unique bundle identifier locally. For an in-place update, preserve the existing identifier and team.
 
 ```bash
 git clone https://github.com/trydavidqix/DailyVlog.git
@@ -60,7 +71,7 @@ The build script verifies the unsigned iPhone ARM64 package and prints its path.
 
 ## Contributing
 
-Include the app build, device model, iOS version, camera route, profile and reproduction steps in a bug report. Distinguish simulator measurements from physical results. Exclude device IDs, credentials and private recordings. Add a regression test for behavior changes.
+See the [contribution guide](CONTRIBUTING.md) for test commands and reporting instructions. Report sensitive issues [privately](SECURITY.md).
 
 ## Credits and license
 
