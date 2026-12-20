@@ -29,10 +29,28 @@ struct LumaStats: Sendable {
         sum += value
         total += 1
     }
+    var allBlack: Bool { total > 0 && sum == 0 }
     var average: Double { sum / Double(max(1, total)) }
     var display: [Double] {
         let peak = Double(max(1, counts.max() ?? 1))
         return counts.map { sqrt(Double($0) / peak) }
+    }
+}
+
+/// Detect persistent black frames before any crop or screen rendering.
+/// Only a hint: a covered lens and missing sensor data can look identical.
+struct BlackPreviewMonitor {
+    private var since: Double?
+    private var last: Double?
+    private var samples = 0
+
+    mutating func update(_ light: LumaStats, at time: Double) -> Bool {
+        guard time.isFinite, light.allBlack else { self = Self(); return false }
+        if let last, time <= last || time - last > 2 { self = Self() }
+        if since == nil { since = time }
+        samples += 1
+        last = time
+        return samples >= 3 && time - (since ?? time) >= 2
     }
 }
 

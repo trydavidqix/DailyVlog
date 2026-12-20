@@ -1,0 +1,387 @@
+{
+  "offline": true,
+  "ffmpeg": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "pyav": "19.1.0",
+  "rate": 48000,
+  "channels": 1,
+  "master": "pcm_f32le",
+  "export": "aac",
+  "target_bps": 160000,
+  "peak_ceiling_db": -1.0,
+  "marker_bits": 18,
+  "checks": [
+    {
+      "seconds": 1800,
+      "reference": {
+        "samples": 86400000,
+        "pcm_sha256": "ce9f9cf3183db974a59646b5f195a8ce4599b7c1f2f45eb7610db254502bcae0",
+        "at_full_scale": 67404,
+        "above_full_scale": 0
+      },
+      "aac_sha256": "1ca32683497d3d360f4e8743cf5bb01de90a827110310adab3add706fadf556f",
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.436945
+        },
+        {
+          "gain_db": -4.771732,
+          "decoded_peak4_db": -1.362721
+        }
+      ],
+      "V": {
+        "master": {
+          "video_sha256": "8d68c5ae93f9c1f39d9ccebae5c908fc7a723edb06815d31df5aa1dd2bb6ca01",
+          "audio_sha256": "ce9f9cf3183db974a59646b5f195a8ce4599b7c1f2f45eb7610db254502bcae0",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 84375,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 3466932637,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 1.0,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "delivery": {
+          "video_sha256": "8d68c5ae93f9c1f39d9ccebae5c908fc7a723edb06815d31df5aa1dd2bb6ca01",
+          "audio_sha256": "1ca32683497d3d360f4e8743cf5bb01de90a827110310adab3add706fadf556f",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 84376,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 3158257339,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 0.7356424927711487,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "images": {
+          "verified_frames": 54000,
+          "first": [
+            0,
+            1,
+            2
+          ],
+          "last": [
+            53997,
+            53998,
+            53999
+          ],
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0
+        },
+        "source_mov_sha256": "b9856d1b0f4b9af84b86303d353f949827f2db5a9a30f902b1377392e348b719"
+      },
+      "H": {
+        "master": {
+          "video_sha256": "b3035467dca299c44020126958b07d8d4ee7a76bd4587673af1b75ff185b9d29",
+          "audio_sha256": "ce9f9cf3183db974a59646b5f195a8ce4599b7c1f2f45eb7610db254502bcae0",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 84375,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 5092533313,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 1.0,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "delivery": {
+          "video_sha256": "b3035467dca299c44020126958b07d8d4ee7a76bd4587673af1b75ff185b9d29",
+          "audio_sha256": "1ca32683497d3d360f4e8743cf5bb01de90a827110310adab3add706fadf556f",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 84376,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 4784121263,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 0.7356424927711487,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "images": {
+          "verified_frames": 54000,
+          "first": [
+            0,
+            1,
+            2
+          ],
+          "last": [
+            53997,
+            53998,
+            53999
+          ],
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0
+        },
+        "source_mov_sha256": "18bbf7b025d1777507da0f0be55709bb17be590be243e7b841dde31d1ea0c012"
+      }
+    },
+    {
+      "seconds": 3600,
+      "reference": {
+        "samples": 172800000,
+        "pcm_sha256": "e221a405451dd3c2102a89b438e2563ed4e071bc4c349d1dffa18a944b1c83de",
+        "at_full_scale": 135756,
+        "above_full_scale": 0
+      },
+      "aac_sha256": "47d0c9ddbfdf3444711282eb58a8465e64dd94916f4e3cf2cc5dcec871ce5c4c",
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.259729
+        },
+        {
+          "gain_db": -4.948948,
+          "decoded_peak4_db": -1.384706
+        }
+      ],
+      "V": {
+        "master": {
+          "video_sha256": "635cb5299d1471d77da3f158c4a9ed6e91eebef4c43aeabe51c6569982a6cd40",
+          "audio_sha256": "e221a405451dd3c2102a89b438e2563ed4e071bc4c349d1dffa18a944b1c83de",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 168750,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 7117658389,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 1,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "delivery": {
+          "video_sha256": "635cb5299d1471d77da3f158c4a9ed6e91eebef4c43aeabe51c6569982a6cd40",
+          "audio_sha256": "47d0c9ddbfdf3444711282eb58a8465e64dd94916f4e3cf2cc5dcec871ce5c4c",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 168751,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 6500834468,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 0.7526738047599792,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "images": {
+          "verified_frames": 108000,
+          "first": [
+            0,
+            1,
+            2
+          ],
+          "last": [
+            107997,
+            107998,
+            107999
+          ],
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0
+        }
+      },
+      "H": {
+        "master": {
+          "video_sha256": "5eb8264dc34653050f0978532ea19a198dff5ce905ffd5d9aecffe490e85cecb",
+          "audio_sha256": "e221a405451dd3c2102a89b438e2563ed4e071bc4c349d1dffa18a944b1c83de",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 168750,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 10209073237,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 1,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "delivery": {
+          "video_sha256": "5eb8264dc34653050f0978532ea19a198dff5ce905ffd5d9aecffe490e85cecb",
+          "audio_sha256": "47d0c9ddbfdf3444711282eb58a8465e64dd94916f4e3cf2cc5dcec871ce5c4c",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 168751,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 9592249316,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "sample_peak": 0.7526738047599792,
+            "first_lag": 0,
+            "last_lag": 0
+          }
+        },
+        "images": {
+          "verified_frames": 108000,
+          "first": [
+            0,
+            1,
+            2
+          ],
+          "last": [
+            107997,
+            107998,
+            107999
+          ],
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0
+        }
+      }
+    }
+  ],
+  "controls": {
+    "seconds": 10,
+    "missing_detected": [
+      0,
+      1
+    ],
+    "repeated_detected": 2,
+    "lag_detected_samples": 1
+  }
+}

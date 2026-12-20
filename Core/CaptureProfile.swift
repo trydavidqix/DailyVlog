@@ -34,12 +34,36 @@ struct OutputMode: Codable, Hashable, Sendable, Identifiable {
         let baseline = resolution == .uhd ? (fps > 30 ? 60 : 38) : (fps > 30 ? 22 : 12)
         switch quality {
         case .standard: return baseline * 1_000_000
-        case .proResLT: return resolution == .uhd ? 60_000_000 : 204_000_000
+        case .proResLT:
+            // The legacy 60 fps mode uses HEVC for the 4K track only.
+            if fps == 60 { return resolution == .uhd ? 60_000_000 : 204_000_000 }
+            return resolution == .uhd ? 410_000_000 : 102_000_000
         // Apple ProRes white paper targets at 29.97 FPS, scaled with the rate.
         case .proResHQ: return (resolution == .uhd ? 884_000_000 : 220_000_000) * max(fps, 1) / 30
         case .high: return baseline * 1_350_000
         case .eco: return baseline * 1_000_000 * 2 / 3
         }
+    }
+}
+
+/// The two channel IDs stay stable in existing receipts and files. Only the
+/// output dimensions change. The first letter describes the primary sensor.
+enum OutputLayout: String, CaseIterable, Codable, Sendable {
+    case hv, vh, hh, vv
+
+    subscript(channel: VideoSide) -> VideoSide {
+        switch self {
+        case .hv: return channel
+        case .vh: return channel == .horizontal ? .vertical : .horizontal
+        case .hh: return .horizontal
+        case .vv: return .vertical
+        }
+    }
+
+    func changing(_ channel: VideoSide, to orientation: VideoSide) -> Self {
+        let a = channel == .horizontal ? orientation : self[.horizontal]
+        let b = channel == .vertical ? orientation : self[.vertical]
+        return a == .horizontal ? (b == .horizontal ? .hh : .hv) : (b == .horizontal ? .vh : .vv)
     }
 }
 
@@ -52,6 +76,13 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var log: Bool
     /// HLG with BT.2020 primaries, 10-bit HEVC. Never combined with Apple Log.
     var hdr: Bool
+    var layout: OutputLayout = .hv
+
+    func withLayout(_ layout: OutputLayout) -> Self {
+        var copy = self
+        copy.layout = layout
+        return copy
+    }
 
     init(_ h: Resolution, _ hFPS: Int, _ v: Resolution, _ vFPS: Int,
          quality: EncodingQuality = .standard, log: Bool = false, hdr: Bool = false) {
@@ -74,12 +105,30 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     static let mixedPro = Self(.uhd, 60, .hd, 60, quality: .proResLT)
     /// Both framings in ProRes 422 HQ: about 8 GB per minute for the pair.
     static let proRes4K = Self(.uhd, 30, .hd, 30, quality: .proResHQ)
+    static let portraitHQ = Self(.hd, 30, .uhd, 30, quality: .proResHQ)
+
+    static let landscapeLT = Self(.uhd, 30, .hd, 30, quality: .proResLT)
+    static let portraitLT = Self(.hd, 30, .uhd, 30, quality: .proResLT)
+
+    var dualLT: Bool { self == .landscapeLT || self == .portraitLT }
+    var dualProRes: Bool { quality == .proResHQ || dualLT }
+
+    static func alignedProRes(_ rotation: SensorRotation, quality: EncodingQuality) -> Self {
+        var result = alignedHQ(rotation)
+        if quality == .proResLT { result.quality = .proResLT }
+        return result
+    }
+
+    static func alignedHQ(_ rotation: SensorRotation) -> Self {
+        rotation == .right || rotation == .left ? .portraitHQ : .proRes4K
+    }
+
     static let economy = Self(.hd, 30, .hd, 30, quality: .eco)
     static let rates = [24, 25, 30, 50, 60]
     // 0.1.0 receipts used integer enum values 0...4, in this order.
     static let legacy: [Self] = [.economy, .hd30, .hd60, .uhd30, .uhd60]
 
-    private enum CodingKeys: String, CodingKey { case horizontal, vertical, quality, log, hdr }
+    private enum CodingKeys: String, CodingKey { case horizontal, vertical, quality, log, hdr, layout }
     init(from decoder: Decoder) throws {
         if let n = try? decoder.singleValueContainer().decode(Int.self), Self.legacy.indices.contains(n) {
             self = Self.legacy[n]
@@ -92,12 +141,16 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
         log = try box.decode(Bool.self, forKey: .log)
         // Receipts before 0.4 have no HDR key.
         hdr = try box.decodeIfPresent(Bool.self, forKey: .hdr) ?? false
+        layout = try box.decodeIfPresent(OutputLayout.self, forKey: .layout) ?? .hv
         guard isExact else {
             throw DecodingError.dataCorruptedError(forKey: .horizontal, in: box, debugDescription: "Cadência inválida.")
         }
     }
 
-    var id: String { "\(horizontal.id)/\(vertical.id)/\(quality.rawValue)/\(log)" + (hdr ? "/hdr" : "") }
+    var id: String {
+        "\(horizontal.id)/\(vertical.id)/\(quality.rawValue)/\(log)" + (hdr ? "/hdr" : "")
+            + (layout == .hv ? "" : "/\(layout.rawValue)")
+    }
     subscript(side: VideoSide) -> OutputMode {
         get { side == .horizontal ? horizontal : vertical }
         set { if side == .horizontal { horizontal = newValue } else { vertical = newValue } }
@@ -106,8 +159,8 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var minimumFPS: Int { min(horizontal.fps, vertical.fps) }
     var isExact: Bool {
         if log && hdr { return false }
-        if quality == .proResLT { return self == .mixedPro }
-        if quality == .proResHQ { return self == .proRes4K }
+        if quality == .proResLT { return self == .mixedPro || dualLT }
+        if quality == .proResHQ { return self == .proRes4K || self == .portraitHQ }
         return Self.rates.contains(horizontal.fps) && Self.rates.contains(vertical.fps) && fps % minimumFPS == 0
     }
     var isPAL: Bool { fps == 25 || fps == 50 }
@@ -116,6 +169,9 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     var height: Int { max(horizontal.resolution.height, vertical.resolution.height) }
     var totalBitRate: Int { horizontal.bitRate(quality) + vertical.bitRate(quality) }
     var label: String {
+        if layout != .hv {
+            return "A \(layout[.horizontal].ratio) \(horizontal.label) / B \(layout[.vertical].ratio) \(vertical.label) \(quality.title)"
+        }
         let pair = horizontal == vertical ? horizontal.label : "H \(horizontal.label) / V \(vertical.label)"
         return pair + (quality == .standard ? "" : " \(quality.title)") + (log ? " Log" : "") + (hdr ? " HDR" : "")
     }
@@ -148,7 +204,7 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
     }
 
     func fits(under ceiling: Self) -> Bool {
-        log == ceiling.log && hdr == ceiling.hdr && quality.rawValue <= ceiling.quality.rawValue &&
+        layout == ceiling.layout && log == ceiling.log && hdr == ceiling.hdr && quality.rawValue <= ceiling.quality.rawValue &&
             VideoSide.allCases.allSatisfy {
                 self[$0].resolution <= ceiling[$0].resolution && self[$0].fps <= ceiling[$0].fps
             }
@@ -161,9 +217,9 @@ struct CaptureProfile: Hashable, Identifiable, Comparable, Codable, Sendable {
 
     func nextLower(in supported: [Self]) -> Self? {
         let feasible = supported.filter { $0 != self && $0.fits(under: self) }
-        if quality == .proResHQ {
+        if dualProRes {
             // Same framing and rate in HEVC first, then the safe default.
-            for fallback in [CaptureProfile.mixed30, .hd30] where feasible.contains(fallback) { return fallback }
+            for fallback in [Self(horizontal.resolution, 30, vertical.resolution, 30), .hd30] where feasible.contains(fallback) { return fallback }
         }
         if quality == .proResLT {
             // These profiles have actually run at sustained rates. Avoid
@@ -261,6 +317,66 @@ enum VideoSide: String, CaseIterable, Codable, Identifiable, Sendable {
     func size(for profile: CaptureProfile) -> Size2 {
         let w = Double(profile[self].resolution.width)
         let h = Double(profile[self].resolution.height)
-        return self == .horizontal ? Size2(w, h) : Size2(h, w)
+        return profile.layout[self] == .horizontal ? Size2(w, h) : Size2(h, w)
+    }
+}
+
+/// Hold at most three original camera samples behind the three Metal commands.
+/// A stalled pool leaves the head untouched. Never invent or rescale timestamps.
+struct StartupBuffer<Frame> {
+    private var entries: [(frame: Frame, tick: Int64)] = []
+    var isEmpty: Bool { entries.isEmpty }
+
+    func protects(_ profile: CaptureProfile, tick: Int64) -> Bool {
+        // The LT pair keeps the same bounded retry window throughout a take.
+        profile.dualLT || (profile.quality == .proResHQ && (tick < Int64(profile.fps) || !isEmpty))
+    }
+
+    mutating func enqueue(_ frame: Frame, tick: Int64) -> Bool {
+        guard entries.count < 3 else { return false }
+        entries.append((frame, tick))
+        return true
+    }
+
+    func next(inFlight: Int) -> (frame: Frame, tick: Int64)? {
+        inFlight < 3 ? entries.first : nil
+    }
+
+    mutating func submitted() { entries.removeFirst() }
+    mutating func cancel() { entries.removeAll() }
+}
+
+/// Only explicit video choices change this preference. Thermal adjustments
+/// remain local to the session, including new parts of an ongoing recording.
+enum VideoPreference {
+    static let key = "selectedVideoProfile.v1"
+
+    static func read(_ defaults: UserDefaults = .standard) -> CaptureProfile {
+        guard let data = defaults.data(forKey: key),
+              let profile = try? JSONDecoder().decode(CaptureProfile.self, from: data) else { return .hd30 }
+        return profile
+    }
+
+    /// A new session always opens in SDR HD. Keep the last manual choice
+    /// available as a shortcut without restoring an expensive profile on launch.
+    static let launchProfile = CaptureProfile.hd30
+
+    static func shortcuts(available: [CaptureProfile], layout: OutputLayout,
+                          rotation: SensorRotation) -> [CaptureProfile] {
+        let portrait = rotation == .left || rotation == .right
+        let first = (layout[.horizontal] == .vertical) == portrait
+        let a = CaptureProfile.mixed30.withLayout(layout)
+        let b = CaptureProfile(.hd, 30, .uhd, 30).withLayout(layout)
+        let fourK = (first ? [a, b] : [b, a]).first(where: available.contains)
+        let hd = [launchProfile, .hd60].map { $0.withLayout(layout) }.filter(available.contains)
+        return hd + [fourK].compactMap { $0 }
+    }
+
+    static func save(_ profile: CaptureProfile, to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(profile) { defaults.set(data, forKey: key) }
+    }
+
+    static func blocksStart(requested: CaptureProfile, active: CaptureProfile) -> Bool {
+        requested.quality.proRes && requested != active
     }
 }

@@ -37,6 +37,8 @@ enum MicrophoneChoice: String, CaseIterable, Identifiable {
 }
 
 struct CameraCapabilities {
+    var sensorSummary = ""
+    var thermalReduction = false
     var profiles: [CaptureProfile] = []
     var routes: [CameraRoute] = []
     var lensNames: [Lens: String] = [:]
@@ -119,7 +121,7 @@ final class CameraHardware {
 
     private func discover() -> ([Lens: AVCaptureDevice], [CameraRoute], [Lens: String]) {
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera],
+            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera, .builtInTrueDepthCamera],
             mediaType: .video, position: .unspecified)
         var cameras = [Lens: AVCaptureDevice]()
         for device in discovery.devices {
@@ -128,6 +130,21 @@ final class CameraHardware {
             if device.deviceType == .builtInWideAngleCamera { cameras[.main] = device }
             if device.deviceType == .builtInUltraWideCamera { cameras[.ultra] = device }
             if device.deviceType == .builtInTelephotoCamera { cameras[.tele] = device }
+        }
+        // Prefer the wide front lens, unless only TrueDepth belongs to a
+        // supported pair with the primary rear lens. Only video is connected.
+        if let depth = discovery.devices.first(where: { $0.position == .front && $0.deviceType == .builtInTrueDepthCamera }) {
+            if cameras[.front] == nil { cameras[.front] = depth }
+            if AVCaptureMultiCamSession.isMultiCamSupported, let rear = cameras[.main] {
+                let sets = discovery.supportedMultiCamDeviceSets
+                func supportsPair(_ front: AVCaptureDevice) -> Bool {
+                    sets.contains { $0.contains(rear) && $0.contains(front) }
+                        && front.formats.contains { $0.isMultiCamSupported }
+                }
+                if let wide = cameras[.front], !supportsPair(wide), supportsPair(depth) {
+                    cameras[.front] = depth
+                }
+            }
         }
         let available = Lens.allCases.filter { cameras[$0] != nil }
         var routes = available.map { CameraRoute(primary: $0) }
@@ -216,6 +233,31 @@ final class CameraHardware {
         if let lens = route.secondary, let secondary = cameras[lens] { devices.append(secondary) }
         let multi = route.isMulti
         var caps = CameraCapabilities()
+        // Enumerate before the pipeline's safety limits and pixel-format filters.
+        if kind == .video && !multi {
+            var inventory = [String: [String]]()
+            for (lens, camera) in cameras {
+                for rate in [30, 60] {
+                    let available = camera.formats.filter { format in
+                        !format.unsupportedCaptureOutputClasses.contains(where: { $0 == AVCaptureVideoDataOutput.self }) &&
+                        format.videoSupportedFrameRateRanges.contains {
+                            $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate)
+                        }
+                    }
+                    let sizes = available.map { CMVideoFormatDescriptionGetDimensions($0.formatDescription) }
+                    inventory["\(lens.rawValue)-\(rate)"] = Set(sizes.map { "\($0.width)x\($0.height)" }).sorted()
+                    if lens == route.primary, rate == 30,
+                       let largest = sizes.max(by: { min($0.width, $0.height) < min($1.width, $1.height) }) {
+                        let edge = min(largest.width, largest.height)
+                        caps.sensorSummary = "Menor lado máximo a 30 FPS: \(edge) px. Dois recortes 4K sem ampliação exigem 3840 px em cada eixo."
+                    }
+                }
+            }
+            if let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+               let data = try? JSONEncoder().encode(inventory) {
+                try? data.write(to: cache.appendingPathComponent("VideoFormats13.json"), options: .atomic)
+            }
+        }
         caps.routes = routes
         caps.lensNames = names
         caps.microphone = enableMic
@@ -248,12 +290,17 @@ final class CameraHardware {
             normal.quality = .standard
             return restricted.contains(normal.label)
         }
-        var candidates = CaptureProfile.choices(log: requested.log, hdr: requested.hdr)
+        let layout: OutputLayout = multi && kind == .video ? requested.layout : .hv
+        requested.layout = layout
+        var candidates = CaptureProfile.choices(log: requested.log, hdr: requested.hdr).map { $0.withLayout(layout) }
         if !requested.tenBit && kind == .video && route == .rear && EncoderSurvey.load(pro: true)?.proPlan != nil {
             candidates.append(.mixedPro)
         }
         if !requested.tenBit && kind == .video && !multi && Self.proResStorage && RealtimeEncoder.hardwareProRes {
+            candidates.append(.landscapeLT)
+            candidates.append(.portraitLT)
             candidates.append(.proRes4K)
+            candidates.append(.portraitHQ)
         }
         let modes = candidates.filter { p in
             if excluded(p) { return false }
@@ -307,7 +354,8 @@ final class CameraHardware {
            let plain = [CaptureProfile.mixed30, .hd30].first(where: modes.contains) {
             requested = plain
         }
-        guard let initial = requested.bestAvailable(in: modes) ?? modes.first(where: { $0 == .hd30 }) ?? modes.first,
+        let baseline = CaptureProfile.hd30.withLayout(layout)
+        guard let initial = requested.bestAvailable(in: modes) ?? modes.first(where: { $0 == baseline }) ?? modes.first,
               let initialFormats = formatTable[FormatKey(initial, multi: multi)] else {
             throw RecordingError.camera("Não há formatos compatíveis para as duas saídas.")
         }
@@ -329,13 +377,15 @@ final class CameraHardware {
             }
             eligible = modes.filter { accepted.contains(FormatKey($0, multi: true)) }
         }
-        guard var profile = requested.bestAvailable(in: eligible) ?? eligible.first(where: { $0 == .hd30 }) ?? eligible.first else {
+        guard var profile = requested.bestAvailable(in: eligible) ?? eligible.first(where: { $0 == baseline }) ?? eligible.first else {
             throw RecordingError.camera("Este par de câmaras excede o orçamento do iPhone.")
         }
         let pressure = max(Conditions.systemLoad(), devices.map(Conditions.cameraLoad).max() ?? .normal)
         switch QualityPolicy.preview(current: profile, supported: eligible, load: pressure) {
         case .keep: break
-        case .reduce(let safe): profile = safe
+        case .reduce(let safe):
+            caps.thermalReduction = true
+            profile = safe
         case .stop: throw RecordingError.camera("Pressão excessiva. Deixa o iPhone arrefecer.")
         }
         if kind == .video {
@@ -383,7 +433,8 @@ final class CameraHardware {
         caps.manualFocus = primary.isLockingFocusWithCustomLensPositionSupported
         caps.tapFocus = primary.isFocusPointOfInterestSupported || primary.isExposurePointOfInterestSupported
         caps.stabilizationModes = supportedModes.map(Self.stabilizerName)
-        caps.adaptiveStabilization = supportedModes.contains(.cinematic) || supportedModes.contains(.cinematicExtended)
+        caps.adaptiveStabilization = Self.preferredStabilizer(supportedModes, profile: profile, multi: devices.count > 1, motion: .calm)
+            != Self.preferredStabilizer(supportedModes, profile: profile, multi: devices.count > 1, motion: .strong)
         caps.standard = !caps.stabilizationModes.isEmpty
         if primary.isExposureModeSupported(.custom), format.minISO < format.maxISO {
             let low = format.minExposureDuration.seconds
@@ -522,7 +573,7 @@ final class CameraHardware {
               pipes.allSatisfy({ $0.connection(with: .video)?.isVideoStabilizationSupported == true }) else { return [] }
         var modes: [AVCaptureVideoStabilizationMode] = [.standard]
         if #available(iOS 26, *) { modes.insert(.lowLatency, at: 0) }
-        if pipes.count == 1, profile.fps <= 30, !profile.log, profile.quality != .eco {
+        if pipes.count == 1, profile.fps <= 30, !profile.log, profile.quality != .eco, !profile.dualProRes {
             modes.append(contentsOf: [.cinematic, .cinematicExtended])
         }
         return modes.filter { mode in formats.allSatisfy { $0.isVideoStabilizationModeSupported(mode) } }
@@ -531,8 +582,11 @@ final class CameraHardware {
     static func preferredStabilizer(_ supported: [AVCaptureVideoStabilizationMode],
                                     profile: CaptureProfile, multi: Bool,
                                     motion: MotionIntensity) -> AVCaptureVideoStabilizationMode {
-        if profile.fps >= 50 || multi {
+        // Keep ordinary SDR preview on a fixed, short stabilization path.
+        // Changes to the camera's temporal filter can stall incoming frames.
+        if profile.fps >= 50 || multi || (!profile.tenBit && !profile.quality.proRes) {
             if #available(iOS 26, *), supported.contains(.lowLatency) { return .lowLatency }
+            if !profile.isUHD && supported.contains(.standard) { return .standard }
         }
         if profile.fps <= 30 && !multi && !profile.log && profile.quality != .eco {
             if motion == .strong && supported.contains(.cinematicExtended) { return .cinematicExtended }

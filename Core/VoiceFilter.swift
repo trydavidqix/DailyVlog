@@ -3,6 +3,16 @@ import Foundation
 /// Linked channels keep their relative levels. This is a conservative speech
 /// filter for PCM, not source separation. Default recording bypasses it.
 struct VoiceFilter {
+    /// Stereo-linked soft knee for enhanced voice. No delay or gain changes below -6 dBFS.
+    static func protect(_ input: SIMD2<Float>) -> SIMD2<Float> {
+        let signal = SIMD2<Float>(input.x.isFinite ? input.x : 0, input.y.isFinite ? input.y : 0)
+        let peak = max(abs(signal.x), abs(signal.y))
+        guard peak > 0.5 else { return signal }
+        let excess = (peak - 0.5) / 0.2
+        let limited: Float = 0.7 - 0.2 / (1 + excess)
+        return signal * (limited / peak)
+    }
+
     private let pole: Float
     private let attack: Float
     private let decay: Float

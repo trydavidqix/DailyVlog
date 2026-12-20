@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Daily Vlog · Prévia do AppCam</title>
+    <link rel="icon" href="../Images/DailyVlog-Icon.png" />
+    <link rel="stylesheet" href="camera.css" />
+    <script defer src="motion.js"></script>
+    <script defer src="coast.js"></script>
+    <script defer src="camera.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="eyebrow"><span class="mark"></span> AppCam</div>
+      <h1>Daily <em>Vlog</em></h1>
+      <p>
+        Ative <b>Frente + atrás</b>. Toque no formato de cada câmera para alternar entre horizontal e
+        vertical.
+      </p>
+      <div id="shortcuts">
+        <div>Gravar ou parar <kbd>Espaço</kbd></div>
+        <div>Pausar ou retomar <kbd>P</kbd></div>
+        <div>Trocar visores <kbd>V</kbd></div>
+        <div>Girar a tela <kbd>R</kbd></div>
+      </div>
+      <div class="actions">
+        <button id="rotate"><i data-icon="rotate"></i> Girar</button>
+        <button id="motion" aria-pressed="true"><i data-icon="motion"></i><span>Movimento</span></button>
+      </div>
+      <small>Simulação local · Sem acesso à câmera ou ao microfone. Nenhum arquivo será gravado.</small>
+    </aside>
+    <main id="phone" data-phase="ready">
+      <header>
+        <button id="title" aria-label="Configurar saídas">
+          <span class="mark"></span>
+          <span
+            >Daily <em>Vlog</em><small>Ovar · Take <span id="take">001</span></small></span
+          >
+        </button>
+        <button id="settings" aria-label="Ajustes"><i data-icon="sliders"></i></button>
+        <button id="library" aria-label="Biblioteca"><i data-icon="folder"></i></button>
+      </header>
+      <section id="status">
+        <div><strong id="phase" role="status">Pronto</strong></div>
+        <time>00:00:00</time>
+        <button id="format"><span>ProRes LT · 30</span><i data-icon="down"></i></button>
+      </section>
+      <button id="dual" aria-pressed="false"><i data-icon="video"></i>Frente + atrás</button>
+      <section id="stage">
+        <section id="meter">
+          <i data-icon="mic"></i>
+          <div id="bars"></div>
+          <span>−18 dB</span>
+        </section>
+        <div id="vertical" class="view">
+          <button class="focus" aria-label="Focar no visor vertical">
+            <canvas></canvas><span class="grid"></span><b></b>
+          </button>
+          <div class="tag">9:16 <span>1080p</span></div>
+          <button class="crop" aria-label="Recorte vertical">
+            <i data-icon="crop"></i><span>1.00×</span>
+          </button>
+        </div>
+        <section id="exposure">
+          <div id="histogram"></div>
+          <i data-icon="sun"></i> <span id="scene">Luz média</span><span id="ev">+0.0 EV</span
+          ><i data-icon="hand"></i>
+        </section>
+        <div id="horizontal" class="view">
+          <button class="focus" aria-label="Focar no visor horizontal">
+            <canvas></canvas><span class="grid"></span><b></b>
+          </button>
+          <div class="tag">16:9 <span>4K</span></div>
+          <button class="crop" aria-label="Recorte horizontal">
+            <i data-icon="crop"></i><span>1.00×</span>
+          </button>
+        </div>
+      </section>
+      <div id="health">
+        <span><i data-icon="temp"></i> Normal</span><span><i data-icon="drive"></i> 125 GB</span
+        ><span id="fps">30 / 30 fps</span>
+      </div>
+      <nav>
+        <button id="grid" aria-label="Grade" aria-pressed="true"><i data-icon="grid"></i></button>
+        <button id="layout" aria-label="Trocar visores" aria-pressed="false">
+          <i data-icon="split"></i>
+        </button>
+        <div id="lenses" aria-label="Lentes">
+          <button>0.5×</button><button aria-pressed="true">1×</button><button>2×</button><button>5×</button>
+        </div>
+        <div id="orientations" hidden>
+          <button id="rear" aria-label="Mudar orientação da traseira">Traseira <b>16:9</b></button>
+          <button id="front" aria-label="Mudar orientação da frontal">Frontal <b>9:16</b></button>
+        </div>
+        <button id="more" aria-label="Mais opções"><i data-icon="more"></i></button>
+        <button id="flip" aria-label="Selecionar câmera"><i data-icon="camera"></i></button>
+      </nav>
+      <footer>
+        <button id="left"><i></i><span></span></button>
+        <button id="record" aria-label="Gravar"><span></span></button>
+        <button id="right"><i></i><span></span></button>
+      </footer>
+      <dialog>
+        <div>
+          <h2></h2>
+          <button aria-label="Fechar" id="close"><i data-icon="close"></i></button>
+        </div>
+        <div id="options"></div>
+      </dialog>
+    </main>
+  </body>
+</html>

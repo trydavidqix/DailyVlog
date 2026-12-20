@@ -15,147 +15,155 @@ struct LibraryScreen: View {
     @ObservedObject private var projects = ProjectStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var playback: MovieSelection?
-    @State private var confirm: MovieSelection?
+    @State private var confirm: OriginalExport?
     @State private var selecting = false
     @State private var selected = Set<UUID>()
     @State private var favoritesOnly = false
     @State private var review: ReviewTarget?
-    @State private var confirmDelete = false
+    @State private var deletion: TakeDeletion?
 
     private struct ReviewTarget: Identifiable { let id: UUID }
 
     var body: some View {
+        let visible = orderedTakes
+        let eligible = selected.intersection(visible)
         NavigationStack {
-            Group {
-                if library.busy && library.segments.isEmpty && library.stills.isEmpty { ProgressView("A verificar os vídeos") }
-                else if library.segments.isEmpty && library.stills.isEmpty {
-                    ContentUnavailableView("Sem capturas", systemImage: "rectangle.stack",
-                                           description: Text("Os dois enquadramentos de cada captura ficam aqui."))
-                } else {
-                    List {
-                        if !library.stills.isEmpty {
-                            Section("Fotos locais") {
-                                ForEach(library.stills, id: \.self) { url in
-                                    HStack {
-                                        let side = url.lastPathComponent.hasSuffix("_H.jpg") ? VideoSide.horizontal : .vertical
-                                        NavigationLink {
-                                            StillPreview(url: url)
-                                        } label: {
-                                            Label(side.label, systemImage: "photo")
-                                            if let stamp = url.lastPathComponent.split(separator: "_").dropFirst().first,
-                                               let date = Double(stamp) {
-                                                Text(Date(timeIntervalSince1970: date).formatted(date: .abbreviated, time: .standard))
-                                                    .font(.caption).foregroundStyle(Palette.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ForEach(orderedTakes, id: \.self) { take in
-                            let parts = library.segments.filter { $0.id.take == take }
-                                .sorted { $0.id.number < $1.id.number }
-                            Section {
-                                takeHeader(take, parts: parts)
-                                    .listRowBackground(Palette.panel)
-                                if !selecting {
-                                    ForEach(parts) { item in
-                                        segmentRow(item)
-                                            .listRowBackground(Palette.panel)
-                                            .padding(.vertical, 6)
-                                    }
-                                }
-                            } header: {
-                                if let first = parts.first {
-                                    Text(first.created.formatted(date: .abbreviated, time: .standard))
-                                }
-                            } footer: {
-                                if parts.count > 1 {
-                                    Text("O perfil mudou durante a gravação. Pode haver uma pausa entre as partes.")
-                                }
-                            }
-                        }
-                    }
-                    .scrollContentBackground(.hidden)
-                    .background(Palette.base)
-                }
-            }
+            libraryContent(visible)
+            .safeAreaInset(edge: .top) { ProjectNotice() }
             .navigationTitle(projects.book.activeTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Concluído") { dismiss() }.disabled(library.busy)
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    NavigationLink { ProjectsScreen() } label: { Label("Projetos", systemImage: "folder") }
-                }
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button { favoritesOnly.toggle() } label: {
-                        Image(systemName: favoritesOnly ? "star.fill" : "star")
-                    }.accessibilityLabel(favoritesOnly ? "Mostrar todos" : "Só favoritos")
-                    Spacer()
-                    if selecting {
-                        Button {
-                            let all = selected.allSatisfy { projects.book.entry($0)?.favorite == true }
-                            projects.change { book in for take in selected { book.setFavorite(take, !all) } }
-                        } label: { Image(systemName: "star.leadinghalf.filled") }
-                            .disabled(selected.isEmpty).accessibilityLabel("Alternar favoritos")
-                        Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
-                            .disabled(selected.isEmpty || library.busy).accessibilityLabel("Apagar selecionados")
-                    }
-                    Button(selecting ? "Concluir" : "Selecionar") {
-                        selecting.toggle()
-                        selected.removeAll()
-                    }.disabled(library.segments.isEmpty)
-                }
-            }
+            .toolbar { libraryToolbar(eligible) }
+            .onChange(of: visible) { _, ids in selected.formIntersection(ids) }
             .sheet(item: $review) { target in TakeReview(take: target.id, library: library) }
-            .confirmationDialog(selected.count == 1 ? "Apagar 1 take da app?" : "Apagar \(selected.count) takes da app?",
-                                isPresented: $confirmDelete, titleVisibility: .visible) {
+            .confirmationDialog(deletion?.takes.count == 1 ? "Apagar 1 take da app?" : "Apagar \(deletion?.takes.count ?? 0) takes da app?",
+                                isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+                                titleVisibility: .visible, presenting: deletion) { request in
                 Button("Apagar", role: .destructive) {
-                    let chosen = selected
                     Task {
-                        await library.delete(takes: chosen)
+                        guard await library.delete(takes: selected.intersection(orderedTakes), confirming: request) else { return }
                         selected.removeAll()
                         selecting = false
                     }
                 }
                 Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text(library.unsaved(takes: selected) ?
-                     "Há vídeos selecionados que não estão em Fotos. Serão apagados definitivamente." :
-                     "Os vídeos H e V e os recibos são removidos. As cópias já em Fotos mantêm-se.")
-            }
-            .task { await library.reload() }
-            .interactiveDismissDisabled(library.busy)
-            .fullScreenCover(item: $playback) { selection in MoviePlayer(url: selection.url) }
-            .alert("Biblioteca", isPresented: Binding(get: { library.message != nil },
-                                                       set: { if !$0 { library.message = nil } })) {
-                Button("OK") { library.message = nil }
-            } message: { Text(library.message ?? "") }
-            .confirmationDialog("A cópia anterior não foi confirmada. O vídeo pode já estar em Fotos.",
-                                isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
-                                titleVisibility: .visible, presenting: confirm) { selection in
-                Button("Guardar outra cópia") {
-                    Task { await library.export(selection.segment, side: selection.side, confirmUncertain: true) }
-                }
-                Button("Cancelar", role: .cancel) {}
+            } message: { request in
+                Text(request.warning)
             }
         }
-        .tint(Palette.mint)
+        .tint(Palette.blue)
         .preferredColorScheme(.dark)
     }
 
-    /// Active scene first, then the rest by recording time. Older takes have no entry.
+    private func libraryContent(_ visible: [UUID]) -> some View {
+        captureList(visible)
+        .task { await library.reload() }
+        .interactiveDismissDisabled(library.busy)
+        .fullScreenCover(item: $playback) { selection in MoviePlayer(url: selection.url) }
+        .alert("Biblioteca", isPresented: Binding(get: { library.message != nil },
+                                                   set: { if !$0 { library.message = nil } })) {
+            Button("OK") { library.message = nil }
+        } message: { Text(library.message ?? "") }
+        .confirmationDialog("A cópia anterior não foi confirmada. O vídeo pode já estar em Fotos.",
+                            isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
+                            titleVisibility: .visible, presenting: confirm) { selection in
+            Button("Guardar outra cópia") {
+                Task { await library.export(selection, confirmUncertain: true) }
+            }
+            Button("Cancelar", role: .cancel) {}
+        }
+    }
+
+    private func captureList(_ visible: [UUID]) -> some View {
+        Group {
+            if library.busy && library.segments.isEmpty && library.stills.isEmpty { ProgressView("A verificar os vídeos") }
+            else if library.segments.isEmpty && library.stills.isEmpty {
+                ContentUnavailableView("Sem capturas", systemImage: "rectangle.stack",
+                                       description: Text("Os dois enquadramentos de cada captura ficam aqui."))
+            } else {
+                List {
+                    if !library.stills.isEmpty {
+                        Section("Fotos locais") {
+                            ForEach(library.stills, id: \.self) { url in
+                                HStack {
+                                    let side = url.lastPathComponent.hasSuffix("_H.jpg") ? VideoSide.horizontal : .vertical
+                                    NavigationLink {
+                                        StillPreview(url: url)
+                                    } label: {
+                                        Label(side.label, systemImage: "photo")
+                                        if let stamp = url.lastPathComponent.split(separator: "_").dropFirst().first,
+                                           let date = Double(stamp) {
+                                            Text(Date(timeIntervalSince1970: date).formatted(date: .abbreviated, time: .standard))
+                                                .font(.caption).foregroundStyle(Palette.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ForEach(visible, id: \.self) { take in
+                        let parts = library.segments.filter { $0.id.take == take }
+                            .sorted { $0.id.number < $1.id.number }
+                        Section {
+                            takeHeader(take, parts: parts)
+                                .listRowBackground(Palette.panel)
+                            if !selecting {
+                                ForEach(parts) { item in
+                                    segmentRow(item)
+                                        .listRowBackground(Palette.panel)
+                                        .padding(.vertical, 6)
+                                }
+                            }
+                        } header: {
+                            if let first = parts.first {
+                                Text(first.created.formatted(date: .abbreviated, time: .standard))
+                            }
+                        } footer: {
+                            if parts.count > 1 {
+                                Text("O perfil mudou durante a gravação. Pode haver uma pausa entre as partes.")
+                            }
+                        }
+                    }
+                }
+                .scrollContentBackground(.hidden)
+                .background(Palette.base)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func libraryToolbar(_ eligible: Set<UUID>) -> some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button("Concluído") { dismiss() }.disabled(library.busy)
+        }
+        ToolbarItem(placement: .topBarLeading) {
+            NavigationLink { ProjectsScreen() } label: { Label("Projetos", systemImage: "folder") }
+        }
+        ToolbarItemGroup(placement: .bottomBar) {
+            Button { favoritesOnly.toggle() } label: {
+                Image(systemName: favoritesOnly ? "star.fill" : "star")
+            }.accessibilityLabel(favoritesOnly ? "Mostrar todos" : "Só favoritos")
+            Spacer()
+            if selecting {
+                Button {
+                    let targets = selected.intersection(orderedTakes)
+                    let all = targets.allSatisfy { projects.book.entry($0)?.favorite == true }
+                    projects.change { book in for take in targets { book.setFavorite(take, !all) } }
+                } label: { Image(systemName: "star.leadinghalf.filled") }
+                    .disabled(eligible.isEmpty || library.busy).accessibilityLabel("Alternar favoritos")
+                Button(role: .destructive) {
+                    deletion = library.deletionRequest(takes: selected.intersection(orderedTakes))
+                } label: { Image(systemName: "trash") }
+                    .disabled(eligible.isEmpty || library.busy).accessibilityLabel("Apagar selecionados")
+            }
+            Button(selecting ? "Concluir" : "Selecionar") {
+                selecting.toggle()
+                selected.removeAll()
+            }.disabled(library.segments.isEmpty)
+        }
+    }
+
     private var orderedTakes: [UUID] {
-        var seen = Set<UUID>()
-        let book = projects.book
-        let takes = library.segments.sorted { $0.created > $1.created }
-            .compactMap { seen.insert($0.id.take).inserted ? $0.id.take : nil }
-            .filter { !favoritesOnly || book.entry($0)?.favorite == true }
-        let active = takes.filter { book.entry($0)?.scene == book.activeScene }
-            .sorted { (book.entry($0)?.number ?? 0) > (book.entry($1)?.number ?? 0) }
-        return active + takes.filter { book.entry($0)?.scene != book.activeScene }
+        projects.book.visibleTakes(in: library.segments, favoritesOnly: favoritesOnly)
     }
 
     private func takeHeader(_ take: UUID, parts: [Segment]) -> some View {
@@ -164,7 +172,7 @@ struct LibraryScreen: View {
         return HStack(spacing: 12) {
             if selecting {
                 Image(systemName: selected.contains(take) ? "checkmark.circle.fill" : "circle")
-                    .font(.title3).foregroundStyle(selected.contains(take) ? Palette.mint : Palette.secondary)
+                    .font(.title3).foregroundStyle(selected.contains(take) ? Palette.blue : Palette.secondary)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -172,7 +180,7 @@ struct LibraryScreen: View {
                     if let speed = parts.first?.timelapse {
                         Text(TimelapseClock.label(speed)).font(.caption2.bold())
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Palette.gold.opacity(0.25), in: Capsule()).foregroundStyle(Palette.gold)
+                            .background(Palette.lilac.opacity(0.25), in: Capsule()).foregroundStyle(Palette.lilac)
                     }
                 }
                 Text(entry.flatMap { e in
@@ -188,7 +196,7 @@ struct LibraryScreen: View {
                     projects.change { $0.setFavorite(take, !(entry?.favorite ?? false)) }
                 } label: {
                     Image(systemName: entry?.favorite == true ? "star.fill" : "star")
-                        .foregroundStyle(entry?.favorite == true ? Palette.gold : Palette.secondary)
+                        .foregroundStyle(entry?.favorite == true ? Palette.lilac : Palette.secondary)
                         .frame(width: 40, height: 44)
                 }
                 .buttonStyle(.borderless)
@@ -219,28 +227,34 @@ struct LibraryScreen: View {
                 Spacer()
                 Label(segment.isComplete ? "Par guardado" : "Parcial",
                       systemImage: segment.isComplete ? "checkmark.circle" : "exclamationmark.triangle")
-                    .foregroundStyle(segment.isComplete ? Palette.mint : Palette.gold)
+                    .foregroundStyle(segment.isComplete ? Palette.blue : Palette.lilac)
             }
             .font(.subheadline.weight(.semibold))
-            if let reason = segment.reason { Text(reason).foregroundStyle(Palette.gold).font(.caption) }
+            if let reason = segment.reason { Text(reason).foregroundStyle(Palette.lilac).font(.caption) }
             if !segment.issues.isEmpty {
-                Text(segment.issues.joined(separator: "\n")).foregroundStyle(Palette.gold).font(.caption)
+                Text(segment.issues.joined(separator: "\n")).foregroundStyle(Palette.lilac).font(.caption)
             }
             ForEach(VideoSide.allCases) { side in
                 if segment.playable.contains(side) {
                     movieActions(segment, side)
                 } else {
-                    Label("\(side.ratio) indisponível", systemImage: "video.slash").foregroundStyle(.secondary)
+                    Label("\(segment.outputTitle(side)) indisponível", systemImage: "video.slash").foregroundStyle(.secondary)
                 }
+            }
+            if VideoSide.allCases.contains(where: { !segment.playable.contains($0) }) {
+                Button("Verificar ficheiros novamente") {
+                    Task { await library.reload(rechecking: segment.id) }
+                }
+                .disabled(library.busy)
             }
             Text(technicalSummary(segment))
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(segment.lossCount == 0 && !segment.discontinuity ? Palette.secondary : Palette.gold)
+                .foregroundStyle(segment.lossCount == 0 && !segment.discontinuity ? Palette.secondary : Palette.lilac)
         }
     }
 
     private func technicalSummary(_ item: Segment) -> String {
-        var values = [String(format: "H %.1f · V %.1f FPS", item.effectiveHorizontalFPS, item.effectiveVerticalFPS),
+        var values = [String(format: "%.1f / %.1f FPS", item.effectiveHorizontalFPS, item.effectiveVerticalFPS),
                       "\(item.lossCount) perdas detetadas"]
         if let route = item.cameraMode { values.append(route) }
         if item.lossCount > 0 {
@@ -251,8 +265,8 @@ struct LibraryScreen: View {
         if let source = item.actualSource { values.append("Fonte \(source)") }
         if let count = item.pauses { values.append("\(count) retomas") }
         if let sides = item.enlargedOutputs, !sides.isEmpty {
-            values.append("Ampliação · " + sides.map(\.ratio).joined(separator: " + "))
-        } else if let scaled = item.scaledSide { values.append("Ampliação · \(scaled.ratio)") }
+            values.append("Ampliação · " + sides.map { item.outputTitle($0) }.joined(separator: " + "))
+        } else if let scaled = item.scaledSide { values.append("Ampliação · \(item.outputTitle(scaled))") }
         return values.joined(separator: "  ·  ")
     }
 
@@ -262,24 +276,25 @@ struct LibraryScreen: View {
         let unknown = segment.exported[side] == .uncertain
         return HStack(spacing: 10) {
             Button { playback = selection } label: {
-                Label(side.ratio, systemImage: "play.circle.fill")
+                Label(segment.outputTitle(side), systemImage: "play.circle.fill")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(side == .horizontal ? Palette.gold : Palette.mint)
+                    .foregroundStyle(side == .horizontal ? Palette.lilac : Palette.blue)
                     .frame(minHeight: 44)
-            }.accessibilityLabel("Reproduzir \(side.label)")
+            }.accessibilityLabel("Reproduzir \(segment.outputTitle(side))")
             Spacer(minLength: 0)
             Button {
-                if unknown { confirm = selection }
-                else { Task { await library.export(segment.id, side: side) } }
+                let request = OriginalExport(segment, side: side)
+                if unknown { confirm = request }
+                else { Task { await library.export(request) } }
             } label: {
                 Image(systemName: saved ? "checkmark.circle.fill" : (unknown ? "questionmark.circle" : "photo.badge.plus"))
                     .frame(width: 44, height: 44)
             }
-            .accessibilityLabel(saved ? "Em Fotos" : "Guardar \(side.label) em Fotos")
-            .disabled(saved || library.busy)
+            .accessibilityLabel(saved ? "Em Fotos" : "Guardar \(segment.outputTitle(side)) em Fotos")
+            .disabled(saved || segment.exported[side] == .pending || library.busy)
             ShareLink(item: selection.url) {
                 Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-            }.accessibilityLabel("Partilhar \(side.label)")
+            }.accessibilityLabel("Partilhar \(segment.outputTitle(side))")
         }
         .buttonStyle(.borderless)
     }
@@ -346,10 +361,10 @@ struct CameraDetails: View {
                             let type = MovieChannel.codec(state.profile, side: side)
                             let codec = type == .proRes422HQ ? "ProRes 422 HQ" :
                                 (type == .proRes422LT ? "ProRes 422 LT" : (type == .hevc ? "HEVC" : "H.264"))
-                            LabeledContent(side.ratio, value: codec + " · " + state.profile.colorTitle)
+                            LabeledContent(state.route.outputName(side, profile: state.profile), value: codec + " · " + state.profile.colorTitle)
                         }
                     } else { LabeledContent("Foto", value: "JPEG · sRGB") }
-                    LabeledContent("Som", value: state.audioReady ? "Microfone · AAC" : "Indisponível")
+                    LabeledContent("Som", value: state.audioReady ? "Microfone · PCM" : "Indisponível")
                     LabeledContent("Estabilização", value: state.conditions.stabilization.joined(separator: " + "))
                     LabeledContent("Pressão", value: state.conditions.caption)
                     if let hw = state.conditions.hardwareCost, let pressure = state.conditions.pressureCost {
@@ -357,7 +372,7 @@ struct CameraDetails: View {
                         LabeledContent("Pressão estimada", value: String(format: "%.0f%%", pressure * 100))
                     }
                     if let detail = state.lossDetail {
-                        LabeledContent("Última parte", value: String(format: "H %.1f · V %.1f FPS", state.horizontalFPS, state.verticalFPS))
+                        LabeledContent("Última parte", value: String(format: "%.1f / %.1f FPS", state.horizontalFPS, state.verticalFPS))
                         Text(detail)
                     }
                     if let space = state.conditions.availableBytes {

@@ -36,7 +36,7 @@ final class MovieChannel: RecordingSink {
     private var closing = false
 
     static func codec(_ profile: CaptureProfile, side: VideoSide) -> AVVideoCodecType {
-        if profile == .mixedPro && side == .vertical { return .proRes422LT }
+        if profile.dualLT || (profile == .mixedPro && side == .vertical) { return .proRes422LT }
         if profile.quality == .proResHQ { return .proRes422HQ }
         return profile.tenBit || RealtimeEncoder.preferred(profile) || profile[side].resolution == .uhd ? .hevc : .h264
     }
@@ -115,7 +115,7 @@ final class MovieChannel: RecordingSink {
         }
         let audioOutput = microphone.settings
         guard writer.canApply(outputSettings: audioOutput, forMediaType: .audio) else {
-            throw RecordingError.audio("O formato de som não é compatível com AAC.")
+            throw RecordingError.audio("Não é possível preservar o PCM deste microfone. Escolhe outra entrada.")
         }
         // QuickTime accepts compressed video samples without a second encode.
         video = AVAssetWriterInput(mediaType: .video, outputSettings: compressed ? nil : output)
@@ -158,10 +158,15 @@ final class MovieChannel: RecordingSink {
         return audio ? .audio(message) : .capacity(message)
     }
 
-    func start(at time: CMTime) throws {
+    func prepareWriting() throws {
         guard writer.status == .unknown, writer.startWriting() else {
             throw failure("Não foi possível iniciar o codificador.")
         }
+    }
+
+    func start(at time: CMTime) throws {
+        if writer.status == .unknown { try prepareWriting() }
+        guard writer.status == .writing else { throw failure("O gravador não está preparado.") }
         writer.startSession(atSourceTime: time)
         // The adaptor's pool is not available before startSession.
         guard writer.status == .writing else { throw failure("O codificador parou no arranque.") }

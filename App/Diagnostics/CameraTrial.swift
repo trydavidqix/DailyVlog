@@ -89,6 +89,11 @@ struct TrialResult: Codable, Sendable {
     var maxRoll: Double?
     var trackingPolls: Int?
     var visionPolls: Int?
+    var maxPairSkewMS: Double?
+    var matchedPCMPeak: Float?
+    var verifiedProfile: Bool?
+    var enlargedChannels: [String]?
+    var calibrationIssue: String?
 
     // A minor timing irregularity or a thermal stop is not a hardware limit.
     var sustainedOverload: Bool {
@@ -144,6 +149,18 @@ struct TrialReport: Codable {
 final class TrialSession: @unchecked Sendable {
     private let durationLock = NSLock()
     private var duration = 10
+    private var cancelled = false
+    let calibration: Bool
+    var interrupted: Bool {
+        durationLock.lock()
+        defer { durationLock.unlock() }
+        return cancelled
+    }
+    func interrupt() {
+        durationLock.lock()
+        cancelled = true
+        durationLock.unlock()
+    }
     var seconds: Int {
         get { durationLock.lock(); defer { durationLock.unlock() }; return duration }
         set { durationLock.lock(); duration = newValue; durationLock.unlock() }
@@ -154,7 +171,8 @@ final class TrialSession: @unchecked Sendable {
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
     let completed: @MainActor (TrialResult) -> Void
 
-    init(seconds: Int = 10, completed: @escaping @MainActor (TrialResult) -> Void) {
+    init(seconds: Int = 10, calibration: Bool = false, completed: @escaping @MainActor (TrialResult) -> Void) {
+        self.calibration = calibration
         self.duration = seconds
         self.completed = completed
     }
@@ -173,7 +191,7 @@ final class TrialSession: @unchecked Sendable {
         return folder
     }
 
-    private func track(_ url: URL, fps: Int) async throws -> TrialTrack {
+    private func track(_ url: URL, fps: Int, side: VideoSide, timeline: inout HDTimeline) async throws -> TrialTrack {
         let asset = AVURLAsset(url: url)
         let video = try await asset.loadTracks(withMediaType: .video)
         let audio = try await asset.loadTracks(withMediaType: .audio)
@@ -195,10 +213,10 @@ final class TrialSession: @unchecked Sendable {
         }
         let fileBytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map { Int64($0) }
         let audioDescriptions = try await audio[0].load(.formatDescriptions)
-        guard let aac = audioDescriptions.first(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC }),
-              let stream = CMAudioFormatDescriptionGetStreamBasicDescription(aac)?.pointee,
+        guard let pcm = audioDescriptions.first(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatLinearPCM }),
+              let stream = CMAudioFormatDescriptionGetStreamBasicDescription(pcm)?.pointee,
               stream.mSampleRate.isFinite, stream.mSampleRate > 0, stream.mChannelsPerFrame > 0 else {
-            throw RecordingError.audio("Pista AAC em falta.")
+            throw RecordingError.audio("Pista PCM em falta.")
         }
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: v, outputSettings: nil)
@@ -214,6 +232,7 @@ final class TrialSession: @unchecked Sendable {
         var ordered = true
         var reading = true
         while reading {
+            if interrupted { throw CancellationError() }
             try autoreleasepool {
                 guard let sample = out.copyNextSampleBuffer() else { reading = false; return }
                 try VideoSampleTimes.forEach(in: sample) { time in
@@ -225,6 +244,7 @@ final class TrialSession: @unchecked Sendable {
                         }
                         if time <= last { ordered = false }
                     }
+                    if calibration { timeline.add(time, side: side) }
                     last = time
                     frames += 1
                 }
@@ -269,11 +289,22 @@ final class TrialSession: @unchecked Sendable {
             result.otherDrops = max(0, original.rejectedPairs - result.writerDrops - result.gpuDrops)
             result.issueCount = original.issues.count
             result.enlarged = original.scaledSide?.rawValue
+            if calibration {
+                result.verifiedProfile = original.profile == profile
+                result.enlargedChannels = original.enlargedOutputs?.map(\.rawValue)
+            }
             result.sourceSize = original.actualSource
+            var timeline = HDTimeline()
             result.primary = try? await track(folder.appendingPathComponent(original.id.videoName(.horizontal)),
-                                              fps: profile.horizontal.fps)
+                                              fps: profile.horizontal.fps, side: .horizontal, timeline: &timeline)
             result.secondary = try? await track(folder.appendingPathComponent(original.id.videoName(.vertical)),
-                                                fps: profile.vertical.fps)
+                                                fps: profile.vertical.fps, side: .vertical, timeline: &timeline)
+            result.maxPairSkewMS = timeline.maxDifferenceMS
+            if calibration, !interrupted, original.written.count == 2, result.primary != nil, result.secondary != nil {
+                let a = folder.appendingPathComponent(original.id.videoName(.horizontal))
+                let b = folder.appendingPathComponent(original.id.videoName(.vertical))
+                result.matchedPCMPeak = try? await VerifiedAudioExport.calibrationPeak(a, b) { self.interrupted }
+            }
             if let h = result.primary, let v = result.secondary, original.written.count == 2, !issue {
                 let minimum = seconds == 10 ? 8.0 : Double(seconds) - 0.1
                 let aligned = [(h, profile.horizontal), (v, profile.vertical)].allSatisfy { track, mode in
@@ -315,6 +346,13 @@ struct TrialStep {
     var exerciseCrop = false
     var pause = false
 
+    static func calibration(_ plan: HDPlan) -> [TrialStep] {
+        plan.steps.map {
+            TrialStep(profile: $0.profile, route: $0.multi ? CameraRoute(primary: .main, secondary: .front) : .rear,
+                      seconds: $0.seconds, pause: $0.pause)
+        }
+    }
+
     static func steps(for mode: String) -> [TrialStep] {
         let fifty = CaptureProfile(.uhd, 50, .hd, 50)
         let regular = [CaptureProfile.mixed30, fifty, .mixedPro]
@@ -347,7 +385,20 @@ struct TrialStep {
 }
 
 @MainActor
-private final class TrialCoordinator: ObservableObject {
+final class TrialCoordinator: ObservableObject {
+    let calibration: HDPlan?
+    let runID = UUID()
+    @Published private(set) var releasing = false
+    @Published private(set) var saved: [HDRecord] = []
+    private var startPower: Bool?
+    private var powerChanged = false
+    private var plugged: Bool? {
+        switch UIDevice.current.batteryState {
+        case .unplugged: return false
+        case .charging, .full: return true
+        default: return nil
+        }
+    }
     @Published private(set) var report = TrialReport()
     @Published private(set) var camera = CameraState()
     let renderer = ImageRenderer()
@@ -387,7 +438,15 @@ private final class TrialCoordinator: ObservableObject {
     private var zoomConfirmed = Set<String>()
     private var progressMark = 0
 
-    init() {
+    init(calibration: HDPlan? = nil) {
+        self.calibration = calibration
+        if let calibration {
+            suite = false
+            mode = "hd"
+            steps = TrialStep.calibration(calibration)
+            report.requested = mode
+            return
+        }
         let args = ProcessInfo.processInfo.arguments
         suite = args.contains("-DailyVlogSuite")
         if suite, let pos = args.firstIndex(of: "-DailyVlogSuite"), args.indices.contains(pos + 1) {
@@ -437,7 +496,7 @@ private final class TrialCoordinator: ObservableObject {
         report.otherAudioBeforeCapture = AVAudioSession.sharedInstance().isOtherAudioPlaying
         report.trackerRequested = tryTracking
         write()
-        let trial = TrialSession { [weak self] result in self?.advance(result) }
+        let trial = TrialSession(calibration: calibration != nil) { [weak self] result in self?.advance(result) }
         session = trial
         engine = CaptureEngine(renderer: renderer, feed: feed, trial: trial) { [weak self] value in
             self?.receive(value)
@@ -464,7 +523,8 @@ private final class TrialCoordinator: ObservableObject {
     private func write() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let url = suite ? TrialReport.suiteURL : (mode == "pro" ? TrialReport.proURL : TrialReport.url)
+        let url = calibration != nil ? URL.cachesDirectory.appendingPathComponent("DailyVlog-HD-current.json") :
+            (suite ? TrialReport.suiteURL : (mode == "pro" ? TrialReport.proURL : TrialReport.url))
         do {
             try encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
         } catch {
@@ -475,9 +535,18 @@ private final class TrialCoordinator: ObservableObject {
     private func receive(_ state: CameraState) {
         guard running, !finished, let step = current else { return }
         camera = state
-        if state.phase == .failed && !recording { report.note = "Câmara indisponível."; finish("error"); return }
+        if stopping && !recording && state.phase == .offline {
+            finish("cancelled")
+            return
+        }
+        if state.phase == .failed && !recording {
+            report.note = state.message ?? "Câmera indisponível."
+            finish("error")
+            return
+        }
         guard !stopping else { return }
         if recording {
+            if plugged != startPower { powerChanged = true }
             guard state.phase != .checking && state.phase != .closing else {
                 let progress = state.phase == .checking ? "checking" : "closing"
                 if report.state != progress {
@@ -516,6 +585,11 @@ private final class TrialCoordinator: ObservableObject {
                     try? await Task.sleep(for: .seconds(1))
                     guard let self, self.running, !self.stopping, self.camera.phase == .paused else { return }
                     self.engine?.togglePause()
+                    try? await Task.sleep(for: .seconds(4))
+                    if self.running && !self.stopping && self.camera.phase == .paused {
+                        self.report.note = "Não foi possível retomar com câmera e microfone ativos."
+                        self.cancel()
+                    }
                 }
             }
             return
@@ -545,7 +619,7 @@ private final class TrialCoordinator: ObservableObject {
             return
         }
         let choices = state.capabilities.profiles + state.capabilities.alternateColorProfiles
-        if state.route == step.route && !choices.contains(profile) {
+        if state.route == step.route && state.profile.layout == profile.layout && !choices.contains(profile) {
             advance(TrialResult(profile: profile.label, status: "unsupported"))
             return
         }
@@ -582,6 +656,8 @@ private final class TrialCoordinator: ObservableObject {
             return
         }
         session?.seconds = step.seconds
+        startPower = plugged
+        powerChanged = false
         freeAtStart = free
         batteryAtStart = battery
         startedWithMusic = state.conditions.otherAudio
@@ -608,7 +684,7 @@ private final class TrialCoordinator: ObservableObject {
         report.state = "capture-\(index + 1)"
         write()
         deadline(step.seconds + 25)
-        engine?.record()
+        engine?.record(expected: step)
     }
 
     private func exercise(_ step: TrialStep, state: CameraState) {
@@ -648,7 +724,8 @@ private final class TrialCoordinator: ObservableObject {
                 }
             }
         }
-        if step.pause, !paused, state.elapsed >= 3 {
+        let pauseAt = calibration == nil ? 3.0 : Double(step.seconds) / 2
+        if step.pause, !paused, state.elapsed >= pauseAt {
             paused = true
             engine?.togglePause()
         }
@@ -692,6 +769,14 @@ private final class TrialCoordinator: ObservableObject {
                 }
             }
         }
+        if let calibration {
+            let item = HDRecord(run: runID, step: calibration.steps[index], measured: measured,
+                                cancelled: stopping, power: powerChanged || plugged != startPower ? nil : startPower)
+            measured = item.result
+            saved.append(item)
+            do { try HDRecord.append(item) }
+            catch { report.note = "Não foi possível salvar o histórico local." }
+        }
         recording = false
         readySince = nil
         attempted = false
@@ -704,6 +789,16 @@ private final class TrialCoordinator: ObservableObject {
         report.results.append(measured)
         index += 1
         if stopping || !result.filesRemoved { finish("cancelled"); return }
+        if camera.phase == .failed {
+            report.note = camera.message ?? "Sessão interrompida."
+            finish("error")
+            return
+        }
+        if calibration != nil && measured.maxLoad >= LoadLevel.serious.rawValue {
+            report.note = "Temperatura ou pressão alta. Deixe o iPhone esfriar antes de repetir."
+            finish("cancelled")
+            return
+        }
         if index == steps.count { finish("done"); return }
         if step.seconds >= 60 && step.profile == .mixedPro && measured.status != "passed" {
             report.note = "Perfil de 60 FPS sem margem para prolongar."
@@ -716,18 +811,22 @@ private final class TrialCoordinator: ObservableObject {
     }
 
     func cancel() {
-        guard running else { return }
+        guard running, !stopping else { return }
         stopping = true
-        if recording {
-            engine?.stopRecording()
-            engine?.suspend()
-        } else { finish("cancelled") }
+        session?.interrupt()
+        // Wait for either the completed recording or the offline event. A
+        // pending configuration can finish after the initial stop request.
+        if recording { engine?.stopRecording() }
+        engine?.suspend()
     }
 
     private func finish(_ state: String) {
         timeout?.cancel()
         if running { UIDevice.current.isBatteryMonitoringEnabled = batteryWasEnabled }
-        engine?.suspend()
+        if let engine {
+            releasing = true
+            engine.suspend { [weak self] in self?.releasing = false }
+        }
         engine = nil
         session = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -747,7 +846,7 @@ struct TrialScreen: View {
 
     var body: some View {
         if leave {
-            CameraScreen().tint(Palette.mint)
+            CameraScreen().tint(Palette.blue)
         } else {
             VStack(spacing: compact ? 6 : 14) {
                 if !compact { CameraMark() }
@@ -762,6 +861,7 @@ struct TrialScreen: View {
                             ForEach(VideoSide.allCases) { side in
                                 MetalPreview(feed: model.feed, renderer: renderer, side: side,
                                              refreshRate: model.camera.previewRate,
+                                             previewScale: CGFloat(model.camera.previewScale),
                                              tap: { point, _ in model.follow(point, side: side) })
                                     .aspectRatio(side == .horizontal ? 16.0 / 9 : 9.0 / 16, contentMode: .fit)
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -771,10 +871,10 @@ struct TrialScreen: View {
                     if model.camera.followEnabled {
                         Text(model.camera.tracking.values.contains(.selected) ? "A seguir" :
                              "Toca numa pessoa para testar o seguimento")
-                            .font(.caption).foregroundStyle(Palette.mint)
+                            .font(.caption).foregroundStyle(Palette.blue)
                     }
                     Text("\(model.camera.phase.caption) · \(model.camera.elapsed.clockText)")
-                        .foregroundStyle(model.camera.phase == .recording ? Palette.recording : Palette.mint)
+                        .foregroundStyle(model.camera.phase == .recording ? Palette.recording : Palette.blue)
                     if model.report.state == "checking" {
                         Text("A conferir os dois ficheiros. Mantém a aplicação aberta.").font(.caption)
                     }
@@ -784,7 +884,7 @@ struct TrialScreen: View {
                 } else if model.finished {
                     ScrollView {
                         Text(model.report.state == "done" ? "Teste concluído" : "Teste interrompido")
-                        if let note = model.report.note { Text(note).foregroundStyle(Palette.gold) }
+                        if let note = model.report.note { Text(note).foregroundStyle(Palette.lilac) }
                         ForEach(Array(model.report.results.enumerated()), id: \.offset) { _, item in
                             VStack(alignment: .leading) {
                                 Text(item.profile + " · " + (item.route ?? "")).font(.headline)
@@ -800,7 +900,7 @@ struct TrialScreen: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
                         }
                     }
-                    Button("Abrir Daily Vlog") { leave = true }.buttonStyle(.borderedProminent)
+                    Button("Abrir Daily Vlog") { leave = true }.buttonStyle(.borderedProminent).disabled(model.releasing)
                 } else {
                     ScrollView {
                         Text("Coloca o iPhone de lado. Evita cenas e conversas privadas nas câmaras usadas.")
@@ -808,9 +908,9 @@ struct TrialScreen: View {
                     }.frame(maxHeight: compact ? 120 : 180)
                     if model.steps.contains(where: { $0.exerciseCrop }) {
                         Toggle("Testar deteção local de pessoas", isOn: $model.tryTracking)
-                            .font(.footnote).tint(Palette.mint).frame(maxWidth: 350)
+                            .font(.footnote).tint(Palette.blue).frame(maxWidth: 350)
                     }
-                    Button("Iniciar teste local") { model.start() }.buttonStyle(.borderedProminent).tint(Palette.mint)
+                    Button("Iniciar teste local") { model.start() }.buttonStyle(.borderedProminent).tint(Palette.blue)
                         .foregroundStyle(.black)
                     Button("Saltar e abrir Daily Vlog") { leave = true }
                 }

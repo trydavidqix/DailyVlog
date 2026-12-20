@@ -1,0 +1,390 @@
+/* Only the full offline walkthrough loads these camera surfaces. */
+:root {
+  --surface: #102828;
+  --panel: #10292b;
+  --quiet: #a3c4c6;
+  --pink: #90f4d0;
+  --blue: #8ff4ce;
+  --lilac: #a4ecf7;
+  --red: #ff3522;
+  --light: #efffff;
+  --muted: #bad6d3;
+  background: #071719;
+}
+body {
+  background:
+    radial-gradient(ellipse at 68% 34%, #16474c, transparent 58%), linear-gradient(125deg, #0d292d, #050d10);
+}
+#map button[aria-current='page'] {
+  background: #76e5ca1c;
+  box-shadow: inset 0 0 0 1px #90f4d04d;
+}
+#map button[aria-current='page'] i,
+#map i,
+.subnav i {
+  color: var(--blue);
+}
+h1 em {
+  background: linear-gradient(130deg, #fff, #84f5c5, #62d9dc);
+  background-clip: text;
+}
+#sheet {
+  background: linear-gradient(164deg, #153638, #061216 60%);
+}
+#phone.glass {
+  display: block;
+  padding: 0;
+  background: #081619;
+  box-shadow:
+    0 0 0 3px #010507,
+    0 0 0 5px #9fbaba,
+    0 0 0 6px #203539,
+    0 25px 85px #0009;
+}
+#phone.glass header,
+#phone.glass #status,
+#phone.glass nav,
+#phone.glass #health,
+#phone.glass :is(#meter, #exposure),
+#phone.glass #stage .view .tag,
+#phone.glass .crop,
+#phone.glass #dual:after,
+#phone.glass #dual i,
+#phone.glass #format i,
+#phone.glass[data-phase='ready'] :is(#left, time),
+#phone.glass:not([data-phase='ready']) :is(#library, #format, #lowerBar),
+#phone.glass.dual #lensButton,
+#phone.glass:not([data-phase='ready']):not(.dual) #flip {
+  display: none;
+}
+#phone.glass #stage {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #fff;
+  overflow: hidden;
+}
+#phone.glass #stage .view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  transform: none;
+  aspect-ratio: auto;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  z-index: 0;
+}
+#phone.glass #stage .view.small {
+  z-index: 1;
+}
+#phone.glass.inset #stage .view.small {
+  inset: 0;
+  margin: auto;
+  width: min(97cqw, calc(97cqh * var(--shape)));
+  height: auto;
+  aspect-ratio: var(--shape);
+  border-radius: 7px;
+  box-shadow:
+    0 0 0 2px #fffffff0,
+    0 1px 5px #0007;
+}
+#phone.glass.inset:not(.dual) #stage .view.small .tag {
+  display: block;
+  color: white;
+  text-shadow: 0 1px 3px #0009;
+  background: transparent;
+  font: 600 14px system-ui;
+  top: 3px;
+  left: 4px;
+}
+#phone.glass.inset #stage .tag:before,
+#phone.glass.inset #stage .tag span {
+  display: none;
+}
+#phone.glass.dual.inset #stage .view.small {
+  inset: 84px 16px auto auto;
+  margin: 0;
+  width: min(36cqw, calc(35cqh * var(--shape)));
+  border-radius: 23px;
+}
+#phone.glass.dual.inset #stage .view.small[data-ratio='16:9'] {
+  width: 53cqw;
+}
+#phone.glass.dual.wide.inset #stage .view.small {
+  inset: 14px 0 auto;
+  margin-inline: auto;
+  width: min(28cqw, calc(51cqh * var(--shape)));
+}
+#phone.glass:not(.inset):not(.wide) #stage .view {
+  height: calc(50% - 0.5px);
+  bottom: auto;
+}
+#phone.glass:not(.inset):not(.wide) #stage .view.small {
+  bottom: 0;
+  top: auto;
+}
+#phone.glass.wide:not(.inset) #stage .view {
+  width: calc(50% - 0.5px);
+  right: auto;
+}
+#phone.glass.wide:not(.inset) #stage .view.small {
+  right: 0;
+  left: auto;
+}
+#phone.glass #stage:after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(#03172c3d, transparent 24%, transparent 65%, #00191f66);
+}
+#topBar,
+#lowerBar,
+#phone.glass footer,
+#quick {
+  display: flex;
+  align-items: center;
+  position: absolute;
+  z-index: 4;
+  gap: 9px;
+}
+#topBar {
+  inset: 20px 16px auto;
+  pointer-events: none;
+}
+#topBar > *,
+#phone.glass footer > * {
+  pointer-events: auto;
+}
+#phone.glass #topBar button,
+#topBar time,
+#modes,
+#phone.glass #orientations,
+#phone.glass #lensButton,
+#phone.glass footer button:not(#record),
+#quick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  width: auto;
+  height: 44px;
+  border-radius: 30px;
+  font-weight: 600;
+  color: #fff;
+  background: linear-gradient(145deg, #fff2, #fff0 55%), #09273645;
+  backdrop-filter: blur(18px) saturate(155%);
+  box-shadow:
+    inset 0 1px 1.5px #fffd,
+    inset 0 -1px 1.5px #fffa,
+    0 3px 14px #061c312c,
+    0 0 0 0.6px #fff5;
+  text-shadow: 0 1px 4px #06212c49;
+}
+#phone.glass #topBar #torch {
+  margin-right: auto;
+}
+#phone.glass #topBar #torch[aria-pressed='true'] {
+  color: #ffed9f;
+}
+#phone.glass #topBar #format {
+  flex: 0 0 auto;
+  padding-inline: 15px;
+  font-size: 15px;
+  white-space: pre;
+}
+#phone.glass #topBar time {
+  font-size: 15px;
+  padding-inline: 14px;
+  gap: 7px;
+}
+#topBar time:before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+}
+[data-phase='paused'] #topBar time:before {
+  background: var(--blue);
+}
+#lowerBar {
+  bottom: 114px;
+  left: 50%;
+  transform: translateX(-50%);
+  flex-direction: column;
+  gap: 11px;
+}
+#phone.glass #lensButton {
+  padding-inline: 12px;
+}
+#phone.glass #orientations {
+  flex: auto;
+  width: 184px;
+  gap: 0;
+}
+#phone.glass #orientations button {
+  background: transparent;
+  color: #fff;
+}
+#phone.glass #orientations b {
+  color: #fff;
+  font: 650 13px system-ui;
+}
+#phone.glass #orientations:before {
+  content: '';
+  position: absolute;
+  width: 1px;
+  height: 50%;
+  background: #fff6;
+}
+#phone.glass #modes {
+  height: 48px;
+  width: min(292px, 89vw);
+  padding: 4px;
+}
+#phone.glass #modes button {
+  display: flex;
+  flex: 1;
+  padding: 0;
+  margin: 0;
+  height: 100%;
+  font-size: 14px;
+  font-weight: 600;
+  border: 0;
+  border-radius: 26px;
+  background: none;
+  color: white;
+  text-shadow: 0 1px 4px #0005;
+}
+#phone.glass.wide:not(.photo) #modes #dual {
+  display: flex !important;
+}
+#phone.glass #modes button[aria-pressed='true'] {
+  background: linear-gradient(165deg, #b3f8df, #7de8c4);
+  color: #082823;
+  text-shadow: none;
+  box-shadow: inset 0 1px 2px #fff9;
+}
+#phone.glass footer {
+  bottom: 19px;
+  left: 0;
+  right: 0;
+  justify-content: space-evenly;
+  pointer-events: none;
+}
+#phone.glass footer #record {
+  box-shadow: 0 1px 6px #0006;
+  background: #0002;
+}
+#phone.glass footer button#library.mark {
+  position: relative;
+  border-radius: 13px;
+  width: 44px;
+  background-size: cover;
+  background-position: center;
+}
+#library svg {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  padding: 3px;
+  background: #08212aba;
+  border-radius: 6px;
+}
+#phone.glass footer #left span {
+  display: none;
+}
+#phone.glass:not([data-phase='ready']):not(.dual) footer:after {
+  content: '';
+  width: 44px;
+}
+#quick {
+  bottom: 230px;
+  left: 50%;
+  padding: 5px 10px;
+  transform: translateX(-50%);
+  height: auto;
+  min-width: 252px;
+}
+#quick #lenses {
+  background: none;
+}
+#quick #right {
+  font-size: 13px;
+}
+#phone.glass.showCrop #stage .view .crop {
+  display: flex;
+  top: 42%;
+  bottom: auto;
+  left: 12px;
+}
+#phone.glass.showCrop #stage .view .crop span {
+  display: inline;
+}
+#phone.glass.wide #topBar {
+  right: 98px;
+  top: 12px;
+}
+#phone.glass.wide footer {
+  inset: 0 16px 0 auto;
+  flex-direction: column;
+  align-items: center;
+}
+#phone.glass.wide #lowerBar {
+  left: 16px;
+  bottom: 15px;
+  transform: none;
+  align-items: flex-start;
+}
+#phone.glass.wide #modes {
+  width: 244px;
+}
+#phone.glass.wide #quick {
+  left: 16px;
+  bottom: 132px;
+  transform: none;
+}
+@media (max-width: 780px), (max-height: 565px) {
+  #phone.glass {
+    box-shadow: none;
+  }
+}
+@media (min-height: 741px) {
+  #phone.glass.dual:not(.wide):not(.inset) #lowerBar {
+    top: calc(50% - 22px);
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  #phone.glass.dual:not(.wide):not(.inset) #lowerBar > * {
+    pointer-events: auto;
+  }
+  #phone.glass.dual:not(.wide):not(.inset) #orientations {
+    flex: none;
+  }
+}
+@media (max-height: 740px) {
+  #phone.glass:not(.wide):not(.inset) #lowerBar {
+    bottom: 50%;
+    transform: translate(-50%, 50%);
+    gap: 5px;
+  }
+  #phone.glass:not(.wide):not(.inset) #quick {
+    bottom: calc(50% + 56px);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  #phone.glass #topBar button,
+  #phone.glass #modes,
+  #lowerBar button,
+  #quick {
+    background: linear-gradient(140deg, #446f7ada, #183f4bca);
+    backdrop-filter: blur(26px);
+  }
+}

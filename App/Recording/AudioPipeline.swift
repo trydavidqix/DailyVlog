@@ -8,6 +8,8 @@ struct MicrophoneFormat {
     let sampleRate: Int32
     let channels: Int
     let isInterleaved: Bool
+    private let bits: Int
+    private let floating: Bool
 
     init(_ packet: CMSampleBuffer) throws {
         guard let format = CMSampleBufferGetFormatDescription(packet),
@@ -17,23 +19,27 @@ struct MicrophoneFormat {
               (1...2).contains(asbd.mChannelsPerFrame) else {
             throw RecordingError.audio("Escolhe um microfone PCM mono ou estéreo.")
         }
+        bits = Int(asbd.mBitsPerChannel)
+        floating = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        guard floating ? bits == 32 : [16, 24, 32].contains(bits) else {
+            throw RecordingError.audio("Precisão de microfone não suportada para gravação PCM.")
+        }
         source = format
         sampleRate = rate
         channels = Int(asbd.mChannelsPerFrame)
         isInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
     }
 
+    /// MOV keeps the microphone rate and precision. Only the channel packing changes.
     var settings: [String: Any] {
-        var rate = Double(sampleRate)
-        if rate > 48_000 {
-            rate = rate.truncatingRemainder(dividingBy: 11_025) == 0 ? 44_100 : 48_000
-        }
-        let bitRate = min(channels * 96_000, Int(rate) * 4 * channels)
         return [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: rate,
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Double(sampleRate),
             AVNumberOfChannelsKey: channels,
-            AVEncoderBitRateKey: bitRate
+            AVLinearPCMBitDepthKey: bits,
+            AVLinearPCMIsFloatKey: floating,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
         ]
     }
 }
@@ -60,7 +66,7 @@ struct AudioPipeline {
     }
 
     /// A zeroed copy of a PCM packet at a new time. Timelapse takes carry silence,
-    /// so the writers still receive continuous AAC that covers every frame.
+    /// so the writers still receive continuous PCM that covers every frame.
     static func silent(like packet: CMSampleBuffer, at time: CMTime) throws -> CMSampleBuffer {
         let failure = RecordingError.audio("Não foi possível preparar o som do timelapse.")
         guard let format = CMSampleBufferGetFormatDescription(packet),

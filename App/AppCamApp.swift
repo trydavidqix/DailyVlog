@@ -21,7 +21,7 @@ struct AppCamApp: App {
             } else {
                 CameraScreen()
                     .preferredColorScheme(.dark)
-                    .tint(Palette.mint)
+                    .tint(Palette.blue)
             }
         }
     }
@@ -32,11 +32,25 @@ final class CameraModel: ObservableObject {
     @Published private(set) var state = CameraState()
     @Published private(set) var permissionDenied = false
     @Published var libraryOpen = false
+    @Published var calibrationOpen = false
+    var calibrationRequested = false
+    private var startingCalibration = false
     @Published var infoOpen = false
-    @Published var grid = true
-    @Published var reticle = true
+    @Published var grid = false
+    @Published var reticle = false
     @Published var zebra = false
-    @Published var inset = false
+    @Published private var singleInset = true
+    @Published private var pairedInset = UserDefaults.standard.object(forKey: "frontBackFloating") as? Bool ?? true
+    var inset: Bool {
+        get { state.route.frontAndBack ? pairedInset : singleInset }
+        set {
+            if state.route.frontAndBack {
+                pairedInset = newValue
+                UserDefaults.standard.set(newValue, forKey: "frontBackFloating")
+            } else { singleInset = newValue }
+        }
+    }
+    @Published var fullFrames = false
     @Published var swapInset = false
     @Published var review: ReviewTarget?
     @Published var reviewAfterTake = UserDefaults.standard.object(forKey: "reviewAfterTake") as? Bool ?? true {
@@ -47,7 +61,7 @@ final class CameraModel: ObservableObject {
     /// so a review is skipped rather than left pending with the camera stopped.
     var otherSheetOpen = false
     /// Away from the camera: the session is suspended while a sheet plays files.
-    private var away: Bool { libraryOpen || review != nil }
+    private var away: Bool { libraryOpen || review != nil || startingCalibration || calibrationOpen }
     let renderer = ImageRenderer()
     let feed = PreviewFeed()
     private(set) var engine: CaptureEngine?
@@ -66,10 +80,18 @@ final class CameraModel: ObservableObject {
         }
     }
 
+    private var checkWidePair = ProcessInfo.processInfo.arguments.contains("-AppCamPreviewProbe")
+        && ProcessInfo.processInfo.arguments.contains("-AppCamWidePair")
+
     private func receive(_ value: CameraState) {
         if let take = value.take, take != state.take { ProjectStore.shared.begin(take: take) }
         let previous = state.finishedTake
         state = value
+        if checkWidePair && value.phase == .ready && value.videoReady {
+            checkWidePair = false
+            let route = CameraRoute(primary: .ultra, secondary: .front)
+            if value.capabilities.routes.contains(route) && active && !away { engine?.select(route: route) }
+        }
         if let finished = value.finishedTake, finished != previous, reviewAfterTake, active { openReview(finished) }
         UIApplication.shared.isIdleTimerDisabled = active && !away && value.phase.isBusy
         if value.phase.isBusy { requestBackgroundTime() }
@@ -126,6 +148,18 @@ final class CameraModel: ObservableObject {
         backgroundTask = .invalid
     }
 
+    func outputsDismissed() {
+        guard calibrationRequested else { return }
+        calibrationRequested = false
+        guard active, !away, state.phase == .ready, state.kind == .video, let engine else { return }
+        startingCalibration = true
+        engine.suspend { [weak self] in
+            guard let self else { return }
+            self.startingCalibration = false
+            if self.active { self.calibrationOpen = true }
+        }
+    }
+
     func openLibrary() {
         guard !state.phase.isBusy, state.phase != .configuring else { return }
         guard let engine else { libraryOpen = true; return }
@@ -152,24 +186,38 @@ final class CameraModel: ObservableObject {
         if active { resume() }
     }
 
-    /// Stacked views, then landscape-main inset, then portrait-main inset.
-    /// Available while recording: only the on-screen layout changes.
-    func cycleLayout() {
-        if !inset {
-            inset = true
-            swapInset = false
-        } else if !swapInset {
-            swapInset = true
+    /// Display only. Never reconfigure the camera session or change file orientation.
+    func cycleLayout() { inset.toggle() }
+
+    func selectRearLens(_ lens: Lens) {
+        guard state.route.frontAndBack, state.phase == .ready else { return }
+        let route = state.route.replacingRear(with: lens)
+        guard state.capabilities.routes.contains(route) else { return }
+        if route == state.route {
+            engine?.reframe(route.rearChannel, zoom: 1)
+            if route.primary != .front { engine?.adjust(zoom: 1) }
         } else {
-            inset = false
-            swapInset = false
+            engine?.select(route: route)
         }
     }
 
-    func toggleRecording() {
+    func widenRear(_ side: VideoSide) {
+        guard state.phase == .ready, state.route.frontAndBack,
+              side == state.route.rearChannel else { return }
+        let current = side == .horizontal ? state.route.primary : state.route.secondary
+        if side == .horizontal && state.controls.zoom > 1.01 {
+            engine?.adjust(zoom: 1)
+        } else if current == .tele {
+            selectRearLens(.main)
+        } else if current == .main {
+            selectRearLens(.ultra)
+        }
+    }
+
+    func toggleRecording(consent: UpscaleConsent? = nil) {
         if state.phase.canStop { engine?.stopRecording() }
         else if state.canStart {
-            if state.kind == .photo { engine?.photograph() } else { engine?.record() }
+            if state.kind == .photo { engine?.photograph() } else { engine?.record(consent: consent) }
         }
     }
 }

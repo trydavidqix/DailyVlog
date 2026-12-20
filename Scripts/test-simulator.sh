@@ -44,42 +44,72 @@ xcodebuild -quiet -project AppCam.xcodeproj -scheme AppCam -configuration Debug 
 if [[ -d "$result" ]]; then
     xcrun xcresulttool get test-results summary --path "$result" > "$work/summary.json"
     cat "$work/summary.json"
-    # The summary keeps one message per test. Print every failure message.
-    if xcrun xcresulttool get test-results tests --path "$result" > "$work/tests.json" 2>/dev/null; then
-        python3 - "$work/tests.json" <<'TREE' || true
+    xcrun xcresulttool get test-results tests --path "$result" > "$work/tests.json"
+    python3 - "$work/summary.json" "$work/tests.json" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1]) as source:
+    summary = json.load(source)
+with open(sys.argv[2]) as source:
     tree = json.load(source)
 
-def walk(node, path):
+# Device-independent iOS cases only. The macOS ProRes bench runs separately.
+required = {
+    "PairRecorderTests/testSimultaneousMoviesAtNonzeroTime",
+    "PairRecorderTests/testPCMContinuityAfterTrimmingOneSampleOverlap",
+    "PairRecorderTests/testPauseAfterOddTickPreservesEncoderPhaseAndVoice",
+    "PairRecorderTests/testRepeatedPausesPreserveMixedCadenceAndAudio",
+    "PairRecorderTests/testStopWhilePausedUsesLastCommittedBoundary",
+    "PairRecorderTests/testVideoToolboxPassthroughPreservesIndependentTimestampsAndAudio",
+    "SyncProbeTests/testSignedLagAndMissingMarkers",
+    "SyncProbeTests/testFrameIdentityRejectsSameParityRepeatAndMissingStart",
+    "SyncProbeTests/testPCMAccountingDoesNotCancelOppositeErrors",
+    "GeometryTests/testSyncMarkersStayInsideBothCropsAtEveryRotation",
+    "PairRecorderTests/testLiveWriterMaintainsIndependentRealSamplesAndSharedAudio",
+    "PairRecorderTests/testPauseCompensatesBothTimestampsAndSharedPCM",
+    "PairRecorderTests/testUnreadableReceiptCannotConfirmPhotosOrHideDeletionWarning",
+    "PairRecorderTests/testLibraryIsolatesCorruptLegacyIndexAndKeepsOrphan",
+    "PairRecorderTests/testProjectStoreOnlyPublishesDurableChanges",
+    "PairRecorderTests/testProjectStorePreservesInvalidBytes",
+    "PairRecorderTests/testSignalLossOnlyRestoresSDRInIdlePreview",
+    "GeometryTests/testFirstPairUsesActual4KCropAndConsentForThatSideOnly",
+    "ProjectBookTests/testResetTrimOnlyChangesTheSelectedPartAfterReopening",
+    "ProjectBookTests/testHiddenTakesLeaveSelectionAndInvalidateDeletion",
+    "TakeTests/testFailedProResStartDoesNotOpenALowerPart",
+    "TakeTests/testOriginalExportRequiresConsentAndPreservesUncertainty",
+    "TakeTests/testOriginalExportKeepsEachResultAndNeverRepeatsSuccess",
+}
+seen = {}
+
+def walk(node, suite=""):
     name = node.get("name", "")
-    children = node.get("children", [])
-    if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
-        print("FAILED " + "/".join(path + [name]))
-        for child in children:
-            if child.get("nodeType") == "Failure Message":
-                print("  - " + child.get("name", ""))
-    inner = path + [name] if node.get("nodeType") in ("Test Suite", "Unit test bundle") else path
-    for child in children:
-        walk(child, inner)
+    kind = node.get("nodeType")
+    if kind == "Test Suite":
+        suite = name
+    if kind == "Test Case":
+        identifier = node.get("nodeIdentifier") or (suite + "/" + name)
+        key = "/".join(identifier.split("/")[-2:]).split(".")[-1].removesuffix("()")
+        status = node.get("result", "Unknown")
+        seen.setdefault(key, set()).add(status)
+        if status != "Passed":
+            print(status, key)
+            for child in node.get("children", []):
+                if child.get("nodeType") == "Failure Message":
+                    print("  - " + child.get("name", ""))
+    for child in node.get("children", []):
+        walk(child, suite)
 
-for node in tree.get("testNodes", []):
-    walk(node, [])
-TREE
-    fi
-    if [[ "$status" == 0 ]]; then
-        python3 - "$work/summary.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1]) as source:
-    result = json.load(source)
-if result.get("failedTests", 0) or not result.get("passedTests", 0):
-    sys.exit("The iOS suite failed or no test passed.")
+for node in tree["testNodes"]:
+    walk(node)
+if summary.get("failedTests") != 0 or any("Failed" in states for states in seen.values()):
+    sys.exit("iOS tests failed or the result summary is invalid.")
+missing = sorted(required - seen.keys())
+incomplete = sorted(key for key in required & seen.keys() if seen[key] != {"Passed"})
+if missing or incomplete or summary.get("passedTests", 0) < len(required):
+    sys.exit(f"Incomplete simulator run. Missing {missing}. Not passed {incomplete}.")
+print(f"iOS simulator: {len(required)} required cases passed. Skipped overall: {summary.get('skippedTests', 0)}.")
 PY
-    fi
 elif [[ "$status" == 0 ]]; then
     echo 'No XCTest result bundle was produced.' >&2
     exit 1

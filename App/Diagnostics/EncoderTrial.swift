@@ -321,7 +321,7 @@ struct CompressionScreen: View {
                 .font(.subheadline).foregroundStyle(Palette.secondary)
             if model.report.state == "running" {
                 ProgressView(value: Double(model.report.runs.count), total: Double(model.count))
-                    .tint(Palette.mint)
+                    .tint(Palette.blue)
                 Button("Interromper", role: .destructive) { model.finish("stopped") }.buttonStyle(.bordered)
             } else {
                 Text(model.report.state == "done" ? "Medição terminada" : "Sem medição ativa")

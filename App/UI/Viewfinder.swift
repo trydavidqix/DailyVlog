@@ -6,18 +6,37 @@ import Combine
 struct Viewfinder: View {
     @ObservedObject var model: CameraModel
     let side: VideoSide
+    var fill = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var marker: Point2?
     @State private var lastTap = 0
 
+    private var probeKey: String? {
+        let state = model.state
+        let route = state.route.id + "-" + side.rawValue
+        if state.phase == .recording, let take = state.take {
+            return "take-\(take.uuidString)-\(state.part)-" + route
+        }
+        return state.phase == .ready && ProcessInfo.processInfo.arguments.contains("-AppCamPreviewProbe") ? "idle-" + route : nil
+    }
+
+    private var focusMotion: Animation? {
+        reduceMotion || model.state.conditions.load >= .serious ? nil : .easeOut(duration: 0.21)
+    }
+
     var body: some View {
         let state = model.state
-        let color = side == .horizontal ? Palette.gold : Palette.mint
+        let orientation = state.profile.layout[side]
         ZStack {
             Color.black
             if let renderer = model.renderer {
                 MetalPreview(feed: model.feed, renderer: renderer, side: side,
                              refreshRate: state.previewRate,
+                             previewScale: CGFloat(state.previewScale),
                              zebra: model.zebra && state.conditions.load < .serious,
+                             fill: fill,
+                             showContext: state.route.frontAndBack && !model.fullFrames,
+                             probeKey: probeKey,
                              zoom: { model.state.framing[side].zoom },
                              tap: { point, device in
                                  let second = state.route.isMulti && side == .vertical
@@ -27,75 +46,59 @@ struct Viewfinder: View {
                                      return
                                  }
                                  guard second ? state.capabilities.tapSecondary : state.capabilities.tapFocus else { return }
-                                 lastTap += 1
-                                 marker = point
+                                 withAnimation(focusMotion) {
+                                     lastTap += 1
+                                     marker = point
+                                 }
                                  model.engine?.adjust(autofocus: true, point: device, secondary: second)
                              },
                              pinch: { zoom, _ in
                                  model.engine?.reframe(side, zoom: zoom)
-                             })
-                    .accessibilityLabel("Pré-visualização \(side.label), \(side.ratio)")
-            }
-            if model.grid || model.reticle || state.guideEnabled {
-                Guides(grid: model.grid, reticle: model.reticle, angle: state.guideEnabled ? state.levelAngle : nil)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            if state.followEnabled {
-                TrackingOverlay(model: model, side: side)
-                    .allowsHitTesting(false).accessibilityHidden(true)
+                             },
+                             widen: { model.widenRear(side) })
+                    .accessibilityLabel("Pré-visualização \(state.route.outputName(side, profile: state.profile)), \(orientation.ratio)")
             }
             if !state.videoReady {
                 ProgressView().tint(.white).allowsHitTesting(false)
             }
-            if let marker {
-                GeometryReader { proxy in
-                    RoundedRectangle(cornerRadius: 9)
-                        .stroke(Palette.gold, lineWidth: 1.8)
-                        .frame(width: 48, height: 48)
-                        .shadow(radius: 3)
-                        .position(x: marker.x * proxy.size.width, y: marker.y * proxy.size.height)
+            GeometryReader { proxy in
+                let pixels = side.size(for: state.profile)
+                let rect = PreviewLayout.imageRect(image: CGSize(width: pixels.width, height: pixels.height),
+                                                   in: proxy.size, fill: fill)
+                ZStack {
+                    if state.route.frontAndBack && !fill &&
+                        (rect.width < proxy.size.width - 1 || rect.height < proxy.size.height - 1) {
+                        Rectangle().strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                    }
+                    if model.grid || model.reticle || state.guideEnabled {
+                        Guides(grid: model.grid, reticle: model.reticle,
+                               angle: state.guideEnabled ? state.levelAngle : nil)
+                    }
+                    if state.followEnabled {
+                        TrackingOverlay(model: model, side: side)
+                    }
+                    if let marker {
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(Palette.blue, lineWidth: 1.8)
+                            .frame(width: 48, height: 48).shadow(radius: 3)
+                            .id(lastTap)
+                            .transition(.asymmetric(insertion: .scale(scale: 1.32).combined(with: .opacity),
+                                                    removal: .opacity))
+                            .position(x: marker.x * rect.width, y: marker.y * rect.height)
+                    }
                 }
-                .allowsHitTesting(false)
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
             }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
+        .clipped()
         .task(id: lastTap) {
             guard marker != nil else { return }
             try? await Task.sleep(for: .milliseconds(1300))
             guard !Task.isCancelled else { return }
-            withAnimation { marker = nil }
-        }
-        .overlay(alignment: .top) {
-            HStack(spacing: 5) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(side.ratio)
-                Text(state.profile[side].resolution.name)
-                if state.route.isMulti {
-                    let lens = side == .horizontal ? state.route.primary : (state.route.secondary ?? state.route.primary)
-                    Text(state.capabilities.lensNames[lens] ?? lens.name)
-                }
-                if state.enlargedOutputs.contains(side) {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(Palette.gold)
-                        .accessibilityLabel("Imagem ampliada")
-                }
-            }
-            .font(.system(.caption2, design: .monospaced, weight: .semibold))
-            .lineLimit(1).minimumScaleFactor(0.65)
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(.black.opacity(0.65), in: Capsule())
-            .padding(9)
-            .allowsHitTesting(false)
-        }
-        .overlay(alignment: .bottomLeading) {
-            if state.phase.takesInput, let minimum = state.minimumCrop[side] {
-                CropMenu(model: model, side: side, minimum: minimum)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(color.opacity(state.phase == .recording ? 0.68 : 0.22), lineWidth: 1)
-                .allowsHitTesting(false)
+            withAnimation(focusMotion) { marker = nil }
         }
     }
 }
@@ -109,11 +112,7 @@ private struct CropMenu: View {
 
     var body: some View {
         Menu {
-            Section("Recorte \(side.ratio)") {
-                if minimum < 0.999 {
-                    Button("Mostrar tudo · com barras") { model.engine?.reframe(side, zoom: minimum) }
-                        .disabled(factor <= minimum + 0.001)
-                }
+            Section("Recorte \(model.state.profile.layout[side].ratio)") {
                 Button("Preencher · 1×") { model.engine?.reframe(side, zoom: 1) }
                     .disabled(abs(factor - 1) < 0.001)
                 if factor > minimum + 0.001 {
@@ -137,13 +136,13 @@ private struct CropMenu: View {
                 }
                 if route != two && routes.contains(two) {
                     Section("Duas câmaras · pode reduzir FPS ou resolução") {
-                        Button("0,5× apenas no visor \(side.ratio)") { model.engine?.select(route: two) }
+                        Button("0,5× apenas no visor \(model.state.profile.layout[side].ratio)") { model.engine?.select(route: two) }
                     }
                 }
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: factor < 1 ? "rectangle.expand.vertical" : "viewfinder")
+                Image(systemName: "viewfinder")
                 Text(String(format: "%.2f×", factor))
             }
             .font(.system(.caption2, design: .rounded, weight: .bold)).monospacedDigit()
@@ -152,7 +151,7 @@ private struct CropMenu: View {
             .frame(minHeight: 40).contentShape(Rectangle())
         }
         .padding(.leading, 7)
-        .accessibilityLabel("Recorte \(side.label), independente da lente")
+        .accessibilityLabel("Recorte \(model.state.route.outputName(side, profile: model.state.profile)), independente da lente")
         .accessibilityValue(String(format: "%.2f×", factor))
     }
 }
@@ -171,7 +170,7 @@ private struct TrackingOverlay: View {
                     if let rect = box.rect(in: plan) {
                         let chosen = state.activeTargets[key] == box && state.tracking[key] == .selected
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(chosen ? Palette.gold : Color.white.opacity(0.82), lineWidth: chosen ? 2 : 1)
+                            .stroke(chosen ? Palette.lilac : Color.white.opacity(0.82), lineWidth: chosen ? 2 : 1)
                             .frame(width: rect.size.width * proxy.size.width,
                                    height: rect.size.height * proxy.size.height)
                             .position(x: (rect.origin.x + rect.size.width / 2) * proxy.size.width,
@@ -199,20 +198,20 @@ struct SoundColumn: View {
                 let h = max(1, (proxy.size.height - 22) / 12)
                 VStack(spacing: 2) {
                     ForEach((0..<12).reversed(), id: \.self) { i in
-                        let color = i >= 10 ? Palette.recording : (i >= 8 ? Palette.gold : Palette.mint)
+                        let color = i >= 10 ? Palette.recording : (i >= 8 ? Palette.lilac : Palette.blue)
                         RoundedRectangle(cornerRadius: 2)
                             .fill(color.opacity(state.audioReady && state.audioLevel * 12 > Float(i) ? 1 : 0.16))
                             .frame(height: h)
                     }
                 }
             }
-            .frame(width: 19, alignment: .center)
+            .frame(width: 22, alignment: .center)
             Text(state.audioClipped ? "SAT" : (state.audioReady ? "\(Int(state.audioLevel * 60) - 60) dB" : "—"))
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
                 .foregroundStyle(state.audioClipped ? Palette.recording : Color.white)
         }
         .font(.caption2.weight(.semibold))
-        .padding(.vertical, 12).frame(maxWidth: 62, maxHeight: 192)
+        .padding(.vertical, 14).frame(maxWidth: 64, maxHeight: 198)
         .background(Palette.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 17))
         .overlay {
             RoundedRectangle(cornerRadius: 17)
@@ -228,7 +227,7 @@ struct SoundColumn: View {
 struct SceneColumn: View {
     let state: CameraState
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             if state.showHistogram, !state.histogram.isEmpty {
                 Canvas { context, extent in
                     let step = extent.width / CGFloat(state.histogram.count)
@@ -236,21 +235,21 @@ struct SceneColumn: View {
                         let bar = CGFloat(sample) * extent.height
                         let rect = CGRect(x: CGFloat(i) * step, y: extent.height - bar,
                                           width: max(1, step), height: bar)
-                        context.fill(Path(rect), with: .color(i > 44 ? Palette.gold : Palette.mint))
+                        context.fill(Path(rect), with: .color(i > 44 ? Palette.lilac : Palette.blue))
                     }
                 }
                 .frame(height: 38)
                 .accessibilityLabel("Histograma de luminância da câmara principal")
             }
             Image(systemName: state.scene == .low ? "moon.stars" : "sun.max")
-                .font(.body).foregroundStyle(Palette.gold)
+                .font(.body).foregroundStyle(Palette.lilac)
             Text(state.scene.rawValue)
             Text(String(format: "%+.1f EV", state.controls.exposure)).monospacedDigit()
-            if state.conditions.stabilized { Image(systemName: "hand.raised.fill").foregroundStyle(Palette.mint) }
+            if state.conditions.stabilized { Image(systemName: "hand.raised.fill").foregroundStyle(Palette.blue) }
         }
         .font(.caption2.weight(.medium)).minimumScaleFactor(0.68).lineLimit(1)
         .padding(.vertical, 12).padding(.horizontal, 6)
-        .frame(maxWidth: 76)
+        .frame(maxWidth: 68)
         .background(Palette.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 17))
         .overlay { RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.14)) }
     }
@@ -262,10 +261,10 @@ struct Meter: View {
         HStack(spacing: 5) {
             Image(systemName: state.audioReady ? "mic.fill" : "mic.slash")
                 .font(.caption).foregroundStyle(state.audioClipped ? Palette.recording :
-                    (state.audioReady ? Palette.mint : Palette.gold))
+                    (state.audioReady ? Palette.blue : Palette.lilac))
             GeometryReader { proxy in
                 Capsule().fill(.white.opacity(0.13))
-                Capsule().fill(state.audioClipped || state.audioLevel > 0.94 ? Palette.recording : Palette.mint)
+                Capsule().fill(state.audioClipped || state.audioLevel > 0.94 ? Palette.recording : Palette.blue)
                     .frame(width: proxy.size.width * CGFloat(state.audioReady ? state.audioLevel : 0))
             }.frame(height: 4)
         }
@@ -302,7 +301,7 @@ private struct Guides: View {
                 }
                 if let angle {
                     Capsule().fill(.white.opacity(0.6)).frame(width: size.width * 0.45, height: 1)
-                    Capsule().fill(abs(angle) < 0.02 ? Palette.mint : Palette.gold)
+                    Capsule().fill(abs(angle) < 0.02 ? Palette.blue : Palette.lilac)
                         .frame(width: size.width * 0.35, height: 2)
                         .rotationEffect(.radians(angle))
                 }
@@ -323,6 +322,25 @@ struct CameraAdjustments: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Captura", selection: Binding(get: { model.state.kind }, set: {
+                        model.engine?.select(kind: $0)
+                    })) {
+                        ForEach(CaptureKind.allCases) { kind in Text(kind.rawValue).tag(kind) }
+                    }.pickerStyle(.segmented).disabled(model.state.phase != .ready)
+                    if model.state.kind == .video && model.state.route.isMulti {
+                        ForEach(VideoSide.allCases) { side in
+                            Picker(model.state.route.cameraName(side), selection: Binding(
+                                get: { model.state.profile.layout[side] },
+                                set: { orientation in
+                                    let p = model.state.profile
+                                    model.engine?.select(profile: p.withLayout(p.layout.changing(side, to: orientation)))
+                                })) {
+                                ForEach(VideoSide.allCases) { value in Text(value.ratio).tag(value) }
+                            }.disabled(model.state.phase != .ready)
+                        }
+                    }
+                } header: { Text("Captura") }
                 Section("Visores") {
                     Toggle("Grelha de terços", isOn: $model.grid)
                     Toggle("Mira central", isOn: $model.reticle)
@@ -333,7 +351,11 @@ struct CameraAdjustments: View {
                         Toggle("Nível de horizonte", isOn: Binding(get: { model.state.guideEnabled },
                             set: { model.engine?.assist(level: $0) }))
                     }
-                    Toggle("Imagem sobre imagem", isOn: $model.inset)
+                    Toggle("Tela dividida", isOn: Binding(get: { !model.inset },
+                        set: { model.inset = !$0 }))
+                    Toggle(model.state.route.frontAndBack ? "Ocultar área fora dos vídeos" : "Mostrar quadros inteiros", isOn: $model.fullFrames)
+                    Text("Preencher a tela pode cortar as bordas da prévia. Os dois arquivos mantêm o enquadramento escolhido.")
+                        .font(.footnote).foregroundStyle(Palette.secondary)
                     Toggle("Rever o take ao terminar", isOn: $model.reviewAfterTake)
                     if model.state.route.primary == .front || model.state.route.secondary == .front {
                         Toggle("Espelhar câmara frontal", isOn: Binding(get: { controls.mirrorFront },
@@ -392,9 +414,9 @@ struct CameraAdjustments: View {
                         LabeledContent("Entrada ativa", value: data.audioInput?.rawValue ?? "A verificar")
                         if data.bluetoothStereo { Text("Saída estéreo Bluetooth · A2DP") }
                         if data.bluetoothHQ {
-                            Text("Microfone Bluetooth em alta qualidade").foregroundStyle(Palette.mint)
+                            Text("Microfone Bluetooth em alta qualidade").foregroundStyle(Palette.blue)
                         } else if data.headsetOutput {
-                            Text("Bluetooth em modo de chamadas · HFP").foregroundStyle(Palette.gold)
+                            Text("Bluetooth em modo de chamadas · HFP").foregroundStyle(Palette.lilac)
                         }
                         if caps.windAvailable {
                             Toggle("Redução de vento", isOn: Binding(get: { controls.windReduction },
@@ -410,17 +432,21 @@ struct CameraAdjustments: View {
                 Section {
                     ForEach(VideoSide.allCases) { side in
                         if let minimum = model.state.minimumCrop[side] {
-                            adjustment(side.label, String(format: "%.2f×", model.state.framing[side].zoom))
+                            HStack {
+                                Text(model.state.route.outputName(side, profile: model.state.profile))
+                                Spacer()
+                                CropMenu(model: model, side: side, minimum: minimum)
+                            }
                             Slider(value: Binding(get: { model.state.framing[side].zoom },
                                 set: { model.engine?.reframe(side, zoom: $0) }), in: minimum...4)
-                                .accessibilityLabel("Recorte \(side.label)")
+                                .accessibilityLabel("Recorte \(model.state.route.outputName(side, profile: model.state.profile))")
                         }
                     }
                     Button("Repor os dois recortes") {
                         for side in VideoSide.allCases { model.engine?.reframe(side, zoom: 1) }
                     }
                 } header: { Text("Enquadramentos independentes") } footer: {
-                    Text("1× preenche o visor. Abaixo de 1× aparecem barras para mostrar mais área. As setas indicam ampliação de píxeis na saída. Na objetiva principal, 2× indica recorte nativo e 2× D indica zoom digital.")
+                    Text("1× preenche o arquivo sem faixas. Para mostrar mais da cena, afaste o iPhone ou escolha a lente 0,5× quando disponível.")
                 }
                 Section {
                     DisclosureGroup("Ajustes avançados da objetiva") {
@@ -479,6 +505,23 @@ struct CameraAdjustments: View {
                     }
                 }
                 Section("Estado") {
+                    HStack {
+                        if model.state.kind == .video { SoundColumn(state: model.state) }
+                        Spacer()
+                        SceneColumn(state: model.state)
+                        Spacer()
+                        VStack(alignment: .trailing) {
+                            Text(model.state.phase.caption)
+                            Text(String(format: "%.1f / %.1f FPS", model.state.horizontalFPS, model.state.verticalFPS))
+                            Text("\(model.state.losses) perdas")
+                        }.font(.caption.monospacedDigit())
+                    }
+                    ForEach(VideoSide.allCases) { side in
+                        if model.state.enlargedOutputs.contains(side) {
+                            LabeledContent(model.state.route.outputName(side, profile: model.state.profile),
+                                           value: model.state.cropDetail[side] ?? "Ampliado")
+                        }
+                    }
                     LabeledContent("Sensor", value: model.state.sourceSize ?? "—")
                     LabeledContent("Objetiva", value: model.state.route.primary.name)
                     let zoom = data.sensorZoom
@@ -509,10 +552,10 @@ struct CameraAdjustments: View {
         .sheet(isPresented: $model.infoOpen) { CameraDetails(model: model) }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .tint(Palette.mint)
+        .tint(Palette.blue)
     }
 
     private func adjustment(_ name: String, _ reading: String) -> some View {
-        LabeledContent(name) { Text(reading).monospacedDigit().foregroundStyle(Palette.mint) }
+        LabeledContent(name) { Text(reading).monospacedDigit().foregroundStyle(Palette.blue) }
     }
 }

@@ -1,0 +1,1486 @@
+{
+  "offline": true,
+  "ffmpeg": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "pyav": "19.1.0",
+  "rate": 48000,
+  "channels": 1,
+  "master": "pcm_f32le",
+  "export": "aac",
+  "target_bps": 160000,
+  "peak_ceiling_db": -1.0,
+  "marker_bits": 18,
+  "checks": [
+    {
+      "seconds": 1800,
+      "reference": {
+        "samples": 86400000,
+        "pcm_sha256": "d339c60bc07920175f905ebcf2296f5ed9b905b738ff6d0c517e06fe414c71ed",
+        "at_full_scale": 67784,
+        "above_full_scale": 0,
+        "expected_sha256": "d339c60bc07920175f905ebcf2296f5ed9b905b738ff6d0c517e06fe414c71ed"
+      },
+      "aac_sha256": "6abbf26aef663601144a761306d3c5f549e1359bb9571d293cdf8948fbe5aeb3",
+      "raw_ticks": 56096,
+      "source_epoch_samples": 4800012,
+      "split_packets": 32,
+      "pauses": [
+        {
+          "resume_frame": 1,
+          "omitted_ticks": 1
+        },
+        {
+          "resume_frame": 29,
+          "omitted_ticks": 15
+        },
+        {
+          "resume_frame": 31,
+          "omitted_ticks": 97
+        },
+        {
+          "resume_frame": 1807,
+          "omitted_ticks": 30
+        },
+        {
+          "resume_frame": 7208,
+          "omitted_ticks": 211
+        },
+        {
+          "resume_frame": 12609,
+          "omitted_ticks": 900
+        },
+        {
+          "resume_frame": 18010,
+          "omitted_ticks": 2
+        },
+        {
+          "resume_frame": 23411,
+          "omitted_ticks": 450
+        },
+        {
+          "resume_frame": 27000,
+          "omitted_ticks": 31
+        },
+        {
+          "resume_frame": 28812,
+          "omitted_ticks": 5
+        },
+        {
+          "resume_frame": 34213,
+          "omitted_ticks": 1
+        },
+        {
+          "resume_frame": 39614,
+          "omitted_ticks": 15
+        },
+        {
+          "resume_frame": 45015,
+          "omitted_ticks": 97
+        },
+        {
+          "resume_frame": 50416,
+          "omitted_ticks": 30
+        },
+        {
+          "resume_frame": 53997,
+          "omitted_ticks": 211
+        }
+      ],
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.077519
+        },
+        {
+          "gain_db": -5.131158,
+          "decoded_peak4_db": -1.633173
+        }
+      ],
+      "V": {
+        "master": {
+          "video_sha256": "7944d6479f9de5bb6a45efb4a13c76cdc440c0322e4dfbeced5c9e19f53180c7",
+          "audio_sha256": "d339c60bc07920175f905ebcf2296f5ed9b905b738ff6d0c517e06fe414c71ed",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 84375,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 3476892271,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "peak": 1.0,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "delivery": {
+          "video_sha256": "7944d6479f9de5bb6a45efb4a13c76cdc440c0322e4dfbeced5c9e19f53180c7",
+          "audio_sha256": "6abbf26aef663601144a761306d3c5f549e1359bb9571d293cdf8948fbe5aeb3",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 84376,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 3168221464,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "peak": 0.7206037044525146,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "images": {
+          "verified_frames": 54000,
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0,
+          "before_after": [
+            [
+              0,
+              2
+            ],
+            [
+              29,
+              45
+            ],
+            [
+              46,
+              144
+            ],
+            [
+              1919,
+              1950
+            ],
+            [
+              7350,
+              7562
+            ],
+            [
+              12962,
+              13863
+            ],
+            [
+              19263,
+              19266
+            ],
+            [
+              24666,
+              25117
+            ],
+            [
+              28705,
+              28737
+            ],
+            [
+              30548,
+              30554
+            ],
+            [
+              35954,
+              35956
+            ],
+            [
+              41356,
+              41372
+            ],
+            [
+              46772,
+              46870
+            ],
+            [
+              52270,
+              52301
+            ],
+            [
+              55881,
+              56093
+            ]
+          ]
+        }
+      },
+      "H": {
+        "master": {
+          "video_sha256": "4517b494b252914e0f7228e59b1095ecbcece0ac33a1921c39dce9e5478c6a26",
+          "audio_sha256": "d339c60bc07920175f905ebcf2296f5ed9b905b738ff6d0c517e06fe414c71ed",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 84375,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 5093453976,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "peak": 1.0,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "delivery": {
+          "video_sha256": "4517b494b252914e0f7228e59b1095ecbcece0ac33a1921c39dce9e5478c6a26",
+          "audio_sha256": "6abbf26aef663601144a761306d3c5f549e1359bb9571d293cdf8948fbe5aeb3",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 54000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 84376,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 4785046417,
+          "sound": {
+            "samples": 86400000,
+            "landmarks": 54000,
+            "peak": 0.7206037044525146,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "images": {
+          "verified_frames": 54000,
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0,
+          "before_after": [
+            [
+              0,
+              2
+            ],
+            [
+              29,
+              45
+            ],
+            [
+              46,
+              144
+            ],
+            [
+              1919,
+              1950
+            ],
+            [
+              7350,
+              7562
+            ],
+            [
+              12962,
+              13863
+            ],
+            [
+              19263,
+              19266
+            ],
+            [
+              24666,
+              25117
+            ],
+            [
+              28705,
+              28737
+            ],
+            [
+              30548,
+              30554
+            ],
+            [
+              35954,
+              35956
+            ],
+            [
+              41356,
+              41372
+            ],
+            [
+              46772,
+              46870
+            ],
+            [
+              52270,
+              52301
+            ],
+            [
+              55881,
+              56093
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "seconds": 3600,
+      "reference": {
+        "samples": 172800000,
+        "pcm_sha256": "cf51801b51e9d9bca56d5adad2a2af4602c759ca0f713a5736bc283f141b8530",
+        "at_full_scale": 135552,
+        "above_full_scale": 0,
+        "expected_sha256": "cf51801b51e9d9bca56d5adad2a2af4602c759ca0f713a5736bc283f141b8530"
+      },
+      "aac_sha256": "7be5b8b17ddaebcccf7b0629a77e990a25b9290e05331e7d537aca99836ec368",
+      "raw_ticks": 111838,
+      "source_epoch_samples": 4800012,
+      "split_packets": 52,
+      "pauses": [
+        {
+          "resume_frame": 1,
+          "omitted_ticks": 1
+        },
+        {
+          "resume_frame": 29,
+          "omitted_ticks": 15
+        },
+        {
+          "resume_frame": 31,
+          "omitted_ticks": 97
+        },
+        {
+          "resume_frame": 1807,
+          "omitted_ticks": 30
+        },
+        {
+          "resume_frame": 7208,
+          "omitted_ticks": 211
+        },
+        {
+          "resume_frame": 12609,
+          "omitted_ticks": 900
+        },
+        {
+          "resume_frame": 18010,
+          "omitted_ticks": 2
+        },
+        {
+          "resume_frame": 23411,
+          "omitted_ticks": 450
+        },
+        {
+          "resume_frame": 28812,
+          "omitted_ticks": 31
+        },
+        {
+          "resume_frame": 34213,
+          "omitted_ticks": 5
+        },
+        {
+          "resume_frame": 39614,
+          "omitted_ticks": 1
+        },
+        {
+          "resume_frame": 45015,
+          "omitted_ticks": 15
+        },
+        {
+          "resume_frame": 50416,
+          "omitted_ticks": 97
+        },
+        {
+          "resume_frame": 54000,
+          "omitted_ticks": 30
+        },
+        {
+          "resume_frame": 55817,
+          "omitted_ticks": 211
+        },
+        {
+          "resume_frame": 61218,
+          "omitted_ticks": 900
+        },
+        {
+          "resume_frame": 66619,
+          "omitted_ticks": 2
+        },
+        {
+          "resume_frame": 72020,
+          "omitted_ticks": 450
+        },
+        {
+          "resume_frame": 77421,
+          "omitted_ticks": 31
+        },
+        {
+          "resume_frame": 82822,
+          "omitted_ticks": 5
+        },
+        {
+          "resume_frame": 88223,
+          "omitted_ticks": 1
+        },
+        {
+          "resume_frame": 93624,
+          "omitted_ticks": 15
+        },
+        {
+          "resume_frame": 99025,
+          "omitted_ticks": 97
+        },
+        {
+          "resume_frame": 104426,
+          "omitted_ticks": 30
+        },
+        {
+          "resume_frame": 107997,
+          "omitted_ticks": 211
+        }
+      ],
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.077519
+        },
+        {
+          "gain_db": -5.131158,
+          "decoded_peak4_db": -1.555077
+        }
+      ],
+      "V": {
+        "master": {
+          "video_sha256": "9b4f4c9479de2bec97236f566dbf8d9ce06d0479a02ee42639c77c8e39c1894e",
+          "audio_sha256": "cf51801b51e9d9bca56d5adad2a2af4602c759ca0f713a5736bc283f141b8530",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 168750,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 7158207281,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "peak": 1.0,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "delivery": {
+          "video_sha256": "9b4f4c9479de2bec97236f566dbf8d9ce06d0479a02ee42639c77c8e39c1894e",
+          "audio_sha256": "7be5b8b17ddaebcccf7b0629a77e990a25b9290e05331e7d537aca99836ec368",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            1080,
+            1920
+          ],
+          "audio_packets": 168751,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_aw",
+          "bytes": 6541393784,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "peak": 0.7206037044525146,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "images": {
+          "verified_frames": 108000,
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0,
+          "before_after": [
+            [
+              0,
+              2
+            ],
+            [
+              29,
+              45
+            ],
+            [
+              46,
+              144
+            ],
+            [
+              1919,
+              1950
+            ],
+            [
+              7350,
+              7562
+            ],
+            [
+              12962,
+              13863
+            ],
+            [
+              19263,
+              19266
+            ],
+            [
+              24666,
+              25117
+            ],
+            [
+              30517,
+              30549
+            ],
+            [
+              35949,
+              35955
+            ],
+            [
+              41355,
+              41357
+            ],
+            [
+              46757,
+              46773
+            ],
+            [
+              52173,
+              52271
+            ],
+            [
+              55854,
+              55885
+            ],
+            [
+              57701,
+              57913
+            ],
+            [
+              63313,
+              64214
+            ],
+            [
+              69614,
+              69617
+            ],
+            [
+              75017,
+              75468
+            ],
+            [
+              80868,
+              80900
+            ],
+            [
+              86300,
+              86306
+            ],
+            [
+              91706,
+              91708
+            ],
+            [
+              97108,
+              97124
+            ],
+            [
+              102524,
+              102622
+            ],
+            [
+              108022,
+              108053
+            ],
+            [
+              111623,
+              111835
+            ]
+          ]
+        }
+      },
+      "H": {
+        "master": {
+          "video_sha256": "cc8dbf621f785fd1250608e60efbd783425e18e83ea3f090cb0749781440b8eb",
+          "audio_sha256": "cf51801b51e9d9bca56d5adad2a2af4602c759ca0f713a5736bc283f141b8530",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 168750,
+          "audio_codec": "pcm_f32le",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 10212870298,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "peak": 1.0,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "delivery": {
+          "video_sha256": "cc8dbf621f785fd1250608e60efbd783425e18e83ea3f090cb0749781440b8eb",
+          "audio_sha256": "7be5b8b17ddaebcccf7b0629a77e990a25b9290e05331e7d537aca99836ec368",
+          "format": "apcs",
+          "pixel_format": "yuv422p10le",
+          "frames": 108000,
+          "fps": 30,
+          "size": [
+            3840,
+            2160
+          ],
+          "audio_packets": 168751,
+          "audio_codec": "aac",
+          "audio_presentation_start_pts": 0,
+          "audio_padding": 0,
+          "pts_faults": 0,
+          "encoder": "Lavc63.24.100 prores_ks_vulkan",
+          "bytes": 9596056801,
+          "sound": {
+            "samples": 172800000,
+            "landmarks": 108000,
+            "peak": 0.7206037044525146,
+            "weak": 0,
+            "lag_samples": [
+              0,
+              0
+            ],
+            "before_after": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          }
+        },
+        "images": {
+          "verified_frames": 108000,
+          "missing": 0,
+          "repeated": 0,
+          "out_of_order": 0,
+          "before_after": [
+            [
+              0,
+              2
+            ],
+            [
+              29,
+              45
+            ],
+            [
+              46,
+              144
+            ],
+            [
+              1919,
+              1950
+            ],
+            [
+              7350,
+              7562
+            ],
+            [
+              12962,
+              13863
+            ],
+            [
+              19263,
+              19266
+            ],
+            [
+              24666,
+              25117
+            ],
+            [
+              30517,
+              30549
+            ],
+            [
+              35949,
+              35955
+            ],
+            [
+              41355,
+              41357
+            ],
+            [
+              46757,
+              46773
+            ],
+            [
+              52173,
+              52271
+            ],
+            [
+              55854,
+              55885
+            ],
+            [
+              57701,
+              57913
+            ],
+            [
+              63313,
+              64214
+            ],
+            [
+              69614,
+              69617
+            ],
+            [
+              75017,
+              75468
+            ],
+            [
+              80868,
+              80900
+            ],
+            [
+              86300,
+              86306
+            ],
+            [
+              91706,
+              91708
+            ],
+            [
+              97108,
+              97124
+            ],
+            [
+              102524,
+              102622
+            ],
+            [
+              108022,
+              108053
+            ],
+            [
+              111623,
+              111835
+            ]
+          ]
+        }
+      }
+    }
+  ],
+  "controls": {
+    "seconds": 10,
+    "resume_frame": 29,
+    "missing_raw_tick": 45,
+    "detected_repeats": 1,
+    "detected_audio_lags": [
+      -1,
+      1
+    ]
+  }
+}

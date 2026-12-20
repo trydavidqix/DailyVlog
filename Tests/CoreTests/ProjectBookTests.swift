@@ -47,6 +47,28 @@ final class ProjectBookTests: XCTestCase {
         XCTAssertEqual(book.activeScene, second)
     }
 
+    func testHiddenTakesLeaveSelectionAndInvalidateDeletion() throws {
+        var book = ProjectBook()
+        let a = SegmentKey(), b = SegmentKey()
+        let parts = [a, b, b.next].map { Segment(id: $0, created: Date(), profile: .hd30) }
+        book.begin(take: a.take)
+        book.begin(take: b.take)
+        book.setFavorite(b.take, true)
+        var selected = Set(book.visibleTakes(in: parts, favoritesOnly: false))
+        let previous = try XCTUnwrap(TakeDeletion(takes: selected, segments: parts))
+        let visible = book.visibleTakes(in: parts, favoritesOnly: true)
+        XCTAssertEqual(visible, [b.take])
+        selected.formIntersection(visible)
+        let request = try XCTUnwrap(TakeDeletion(takes: selected, segments: parts))
+        XCTAssertNotEqual(previous, request)
+        XCTAssertEqual(request.parts, [b, b.next])
+        book.setFavorite(b.take, false)
+        selected.formIntersection(book.visibleTakes(in: parts, favoritesOnly: true))
+        XCTAssertNil(TakeDeletion(takes: selected, segments: parts))
+        selected.formIntersection(book.visibleTakes(in: parts, favoritesOnly: false))
+        XCTAssertTrue(selected.isEmpty)
+    }
+
     func testFavoritesTrimsAndRoundTrip() throws {
         // Whole seconds: ISO 8601 storage drops fractional seconds.
         var book = ProjectBook(now: Date(timeIntervalSince1970: 1_800_000_000))
@@ -64,6 +86,18 @@ final class ProjectBookTests: XCTestCase {
         XCTAssertEqual(copy.entry(take)?.favorite, true)
         XCTAssertEqual(copy.entry(take)?.trims[1], ProjectBook.Trim(start: 1.5, end: 8))
         XCTAssertEqual(copy.takes.count, 1)
+    }
+
+    func testResetTrimOnlyChangesTheSelectedPartAfterReopening() throws {
+        var book = ProjectBook()
+        let take = UUID()
+        book.begin(take: take)
+        let first = ProjectBook.Trim(start: 1.5, end: 8)
+        book.setTrim(take, part: 1, first)
+        book.setTrim(take, part: 2, ProjectBook.Trim(start: 2, end: 6))
+        book.setTrim(take, part: 2, nil)
+        let reopened = try JSONDecoder().decode(ProjectBook.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(reopened.entry(take)?.trims, [1: first])
     }
 
     func testTrimClampsAndRejectsDegenerateRanges() {

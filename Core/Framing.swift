@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// AVFoundation clockwise rotation relative to a nonmirrored rear sensor.
 /// The rotation is frozen for all segments of the same take.
@@ -68,6 +71,13 @@ struct ViewCrop: Equatable, Sendable {
 }
 
 struct FrameAdjustments: Equatable, Sendable {
+    /// Ordinary camera gestures always fill both files. The diagnostic suite
+    /// can still construct an explicit matte to test the low-level renderer.
+    mutating func fillOutputs() {
+        horizontal.zoom = CropGeometry.clamp(horizontal.zoom, 1, 4)
+        vertical.zoom = CropGeometry.clamp(vertical.zoom, 1, 4)
+    }
+
     var horizontal = ViewCrop()
     var vertical = ViewCrop()
     subscript(side: VideoSide) -> ViewCrop {
@@ -161,4 +171,98 @@ struct FrameMatcher<Frame> {
         }
         return nil
     }
+}
+
+/// The dialog approves particular 4K outputs of one profile, not a future profile.
+struct UpscaleConsent: Equatable, Sendable {
+    let profile: CaptureProfile
+    let sides: Set<VideoSide>
+
+    init(profile: CaptureProfile, enlarged: Set<VideoSide>) {
+        self.profile = profile
+        sides = enlarged.filter { profile[$0].resolution == .uhd }
+    }
+
+    func permits(_ plan: CropPlan, side: VideoSide, active: CaptureProfile) -> Bool {
+        guard active[side].resolution == .uhd && plan.upscales else { return true }
+        return active == profile && sides.contains(side)
+    }
+}
+
+/// Screen geometry only. Channel IDs never change when switching the monitor.
+struct PreviewLayout {
+    /// A preview of one output must not crop the other camera's file again.
+    static func fillsBounds(frontBack: Bool, inset: Bool, showWhole: Bool) -> Bool {
+        !frontBack && !inset && !showWhole
+    }
+
+    static func imageRect(image: CGSize, in bounds: CGSize, fill: Bool) -> CGRect {
+        guard image.width > 0, image.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let x = bounds.width / image.width, y = bounds.height / image.height
+        let scale = fill ? max(x, y) : min(x, y)
+        let size = CGSize(width: image.width * scale, height: image.height * scale)
+        return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2,
+                      width: size.width, height: size.height)
+    }
+
+    static func normalizedUIKitPoint(_ point: CGPoint, image: CGSize, in bounds: CGSize,
+                                     fill: Bool = false) -> Point2? {
+        let rect = imageRect(image: image, in: bounds, fill: fill)
+        guard rect.width > 0, rect.height > 0, CGRect(origin: .zero, size: bounds).contains(point),
+              rect.contains(point) else { return nil }
+        return Point2((point.x - rect.minX) / rect.width, (point.y - rect.minY) / rect.height)
+    }
+
+    let main: VideoSide
+    let floating: Bool
+    let primary: CGRect
+    let secondary: CGRect
+
+    init(size: CGSize, layout: OutputLayout, multi: Bool, frontFirst: Bool, floating: Bool,
+         swapped: Bool, topInset: CGFloat) {
+        self.floating = floating
+        let w = max(1, size.width), h = max(1, size.height)
+        let wide = w > h
+        let rear: VideoSide = frontFirst ? .vertical : .horizontal
+        let base: VideoSide = multi ? rear : (wide ? .horizontal : .vertical)
+        main = swapped ? (base == .horizontal ? .vertical : .horizontal) : base
+        if !floating {
+            let width = wide ? (w - 1) / 2 : w
+            let height = wide ? h : (h - 1) / 2
+            primary = CGRect(x: 0, y: 0, width: width, height: height)
+            secondary = CGRect(x: w - width, y: h - height, width: width, height: height)
+            return
+        }
+        primary = CGRect(x: 0, y: 0, width: w, height: h)
+        let other: VideoSide = main == .horizontal ? .vertical : .horizontal
+        let ratio: CGFloat = layout[other] == .horizontal ? 16.0 / 9 : 9.0 / 16
+        if !multi {
+            let width = max(0, min(w - 12, (h - 12) * ratio))
+            secondary = CGRect(x: (w - width) / 2, y: (h - width / ratio) / 2,
+                               width: width, height: width / ratio)
+        } else {
+            var width = min(w * (wide ? 0.29 : (ratio > 1 ? 0.53 : 0.36)), h * (wide ? 0.51 : 0.35) * ratio)
+            var x = wide ? max(12, w * 0.5 - width / 2) : w - width - 16
+            var y = wide ? 14 : min(topInset + 66, h - width / ratio - 16)
+            // Keep the floating camera outside a centered cross-format output.
+            if !wide && layout[main] == .horizontal {
+                let room = (h - w * 9 / 16) / 2 - topInset - 74
+                if room >= 48 {
+                    width = min(width, room * ratio)
+                    x = w - width - 16
+                    y = topInset + 66
+                }
+            } else if wide && layout[main] == .vertical {
+                let room = (w - h * 9 / 16) / 2 - 24
+                if room >= 48 {
+                    width = min(width, room)
+                    x = (w - h * 9 / 16) / 2 - width - 10
+                    y = max(10, (h - width / ratio) / 2)
+                }
+            }
+            secondary = CGRect(x: x, y: y, width: width, height: width / ratio)
+        }
+    }
+
+    func rect(for side: VideoSide) -> CGRect { side == main ? primary : secondary }
 }

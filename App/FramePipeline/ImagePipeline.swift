@@ -11,6 +11,8 @@ struct PreviewFrame {
     let vertical: CIImage
     let framing: Framing
     var secondaryFraming: Framing?
+    // Optional area beyond the file edges. This stays in the monitor only.
+    var surroundings: [VideoSide: CIImage] = [:]
     func geometry(_ side: VideoSide) -> Framing {
         side == .vertical ? (secondaryFraming ?? framing) : framing
     }
@@ -36,7 +38,40 @@ struct PreviewFrame {
 final class PreviewFeed: @unchecked Sendable {
     private let lock = NSLock()
     private var value: PreviewFrame?
-    func publish(_ frame: PreviewFrame?) { lock.lock(); value = frame; lock.unlock() }
+    private var listeners: [UUID: @MainActor () -> Void] = [:]
+    private var pending = false
+
+    @MainActor func observe(_ redraw: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        listeners[id] = redraw
+        lock.unlock()
+        return id
+    }
+
+    @MainActor func remove(_ id: UUID) {
+        lock.lock()
+        listeners.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func publish(_ frame: PreviewFrame?) {
+        lock.lock()
+        value = frame
+        let notify = !pending && !listeners.isEmpty
+        if notify { pending = true }
+        lock.unlock()
+        // Never queue buffers or one task per frame when the interface is busy.
+        if notify { DispatchQueue.main.async { [weak self] in self?.redraw() } }
+    }
+
+    @MainActor private func redraw() {
+        lock.lock()
+        pending = false
+        let views = listeners
+        lock.unlock()
+        for update in views.values { update() }
+    }
     func snapshot() -> PreviewFrame? { lock.lock(); defer { lock.unlock() }; return value }
 }
 final class ImageRenderer: @unchecked Sendable {
@@ -52,7 +87,7 @@ final class ImageRenderer: @unchecked Sendable {
         context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
             .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!])
     }
-    func transform(_ image: CIImage, plan: CropPlan) -> CIImage {
+    private func transformMatrix(_ plan: CropPlan) -> CGAffineTransform {
         let c = cos(plan.angle), s = sin(plan.angle), z = plan.scale
         var transform = CGAffineTransform(a: z*c, b: z*s, c: -z*s, d: z*c,
             tx: plan.output.width/2-z*(c*plan.center.x-s*plan.center.y),
@@ -61,6 +96,11 @@ final class ImageRenderer: @unchecked Sendable {
             // Same flip as CropPlan.sourceToOutput: x becomes width - x.
             transform = transform.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: plan.output.width, ty: 0))
         }
+        return transform
+    }
+
+    func transform(_ image: CIImage, plan: CropPlan) -> CIImage {
+        let transform = transformMatrix(plan)
         // Extend edge texels only for the resampling filter footprint. Geometry
         // still constrains the entire output to the real sensor image.
         let bounds = CGRect(x: 0, y: 0, width: plan.output.width, height: plan.output.height)
@@ -80,7 +120,8 @@ final class ImageRenderer: @unchecked Sendable {
     /// Keep a lazy CI graph rooted in one sample. Both the viewfinders and
     /// the encoder inputs use these two images, including the same rotation.
     func compose(_ image: CIImage, rotation: SensorRotation, profile: CaptureProfile,
-                 adjustments: FrameAdjustments = FrameAdjustments()) throws -> PreviewFrame {
+                 adjustments: FrameAdjustments = FrameAdjustments(),
+                 contextSide: VideoSide? = nil) throws -> PreviewFrame {
         let orientation: CGImagePropertyOrientation
         switch rotation {
         case .up: orientation = .up
@@ -94,9 +135,12 @@ final class ImageRenderer: @unchecked Sendable {
         ))
         let framing = try Framing(sensor: Size2(image.extent.width, image.extent.height),
                                   rotation: rotation, profile: profile, adjustments: adjustments)
-        return PreviewFrame(horizontal: transform(normalized, plan: framing.horizontal),
-                            vertical: transform(normalized, plan: framing.vertical),
-                            framing: framing)
+        var result = PreviewFrame(horizontal: transform(normalized, plan: framing.horizontal),
+                                  vertical: transform(normalized, plan: framing.vertical), framing: framing)
+        if let side = contextSide {
+            result.surroundings[side] = normalized.transformed(by: transformMatrix(framing[side]))
+        }
+        return result
     }
 }
 
@@ -119,11 +163,14 @@ struct SensorPair {
 
 extension ImageRenderer {
     func preview(_ pair: SensorPair, profile: CaptureProfile) throws -> PreviewFrame {
-        let a = try compose(CIImage(cvPixelBuffer: pair.first.pixel), rotation: pair.first.rotation, profile: profile, adjustments: pair.adjustments)
+        let a = try compose(CIImage(cvPixelBuffer: pair.first.pixel), rotation: pair.first.rotation,
+                            profile: profile, adjustments: pair.adjustments,
+                            contextSide: pair.second == nil ? nil : .horizontal)
         guard let other = pair.second else { return a }
-        let b = try compose(CIImage(cvPixelBuffer: other.pixel), rotation: other.rotation, profile: profile, adjustments: pair.adjustments)
+        let b = try compose(CIImage(cvPixelBuffer: other.pixel), rotation: other.rotation,
+                            profile: profile, adjustments: pair.adjustments, contextSide: .vertical)
         return PreviewFrame(horizontal: a.horizontal, vertical: b.vertical, framing: a.framing,
-                            secondaryFraming: b.framing)
+                            secondaryFraming: b.framing, surroundings: a.surroundings.merging(b.surroundings) { _, rhs in rhs })
     }
 }
 
@@ -146,6 +193,16 @@ final class PlaneRenderer {
                           uint2 p [[thread_position_in_grid]]) {
         const float2 outSize = float2(dst.get_width(), dst.get_height());
         if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+        // Exact 8-bit 4:2:0 quarter turns need neither interpolation nor
+        // normalized coordinate transforms. Both planes have matching layouts.
+        if (flags.w == 5) {
+            uint2 q = p;
+            if (flags.x == 1) q = uint2(p.y, src.get_height() - 1u - p.x);
+            else if (flags.x == 2) q = uint2(src.get_width(), src.get_height()) - 1u - p;
+            else if (flags.x == 3) q = uint2(src.get_width() - 1u - p.y, p.x);
+            dst.write(src.read(q), p);
+            return;
+        }
         const float2 d = (float2(p) + 0.5f) / outSize - 0.5f;
         const float2 uv = float2(dot(rowX.xy, d) + rowX.z, dot(rowY.xy, d) + rowY.z);
         if (rowX.w > 0 && (any(uv < 0.0f) || any(uv > 1.0f))) {
@@ -293,6 +350,9 @@ final class PlaneRenderer {
                     let layout: UInt32 = output422 ? (plane == 0 ? 3 : 4) : (chroma422 && plane == 1 ? 2 : (deep ? 1 : 0))
                     var flags = SIMD4<UInt32>(UInt32(frame.rotation.rawValue / 90), full ? 1 : 0,
                                               UInt32(plane), layout)
+                    if layout == 0 && !full && plan.isIdentity && frame.denoise == 0 {
+                        flags.w = 5
+                    }
                     encoder.setTexture(src, index: 0)
                     encoder.setTexture(dst, index: 1)
                     encoder.setBytes(&flags, length: MemoryLayout.size(ofValue: flags), index: 0)

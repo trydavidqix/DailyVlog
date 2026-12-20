@@ -41,7 +41,7 @@ enum SegmentFiles {
 actor SegmentStore {
     static let shared = SegmentStore()
 
-    func load(in folder: URL = SegmentFiles.directory) async throws -> [Segment] {
+    func load(in folder: URL = SegmentFiles.directory, rechecking: SegmentKey? = nil) async throws -> [Segment] {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
@@ -96,11 +96,11 @@ actor SegmentStore {
                 let accessible = fm.fileExists(atPath: folder.appendingPathComponent(id.videoName(side)).path)
                 if !accessible && segment.playable.contains(side) {
                     segment.playable.removeAll { $0 == side }
-                    segment.note("Falta o ficheiro \(side.ratio).")
+                    segment.note("Falta o ficheiro \(segment.outputTitle(side)).")
                     changed = true
                 }
             }
-            if !segment.inspected {
+            if !segment.inspected || id == rechecking {
                 segment = await inspect(segment, in: folder)
                 changed = true
             }
@@ -133,10 +133,11 @@ actor SegmentStore {
                     throw RecordingError.storage("Pista de vídeo inválida.")
                 }
                 let size = try await video.load(.naturalSize)
-                if original.profile?.quality == .proResHQ {
+                if let profile = original.profile, profile.dualProRes {
+                    let expected = profile.dualLT ? kCMVideoCodecType_AppleProRes422LT : kCMVideoCodecType_AppleProRes422HQ
                     let descriptions = try await video.load(.formatDescriptions)
-                    if !descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_AppleProRes422HQ }) {
-                        result.note("O codec ProRes 422 HQ não foi confirmado em \(side.ratio).")
+                    if !descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == expected }) {
+                        result.note("O codec \(profile.quality.title) não foi confirmado em \(original.outputTitle(side)).")
                     }
                 }
                 if original.profile?.hdr == true {
@@ -146,13 +147,13 @@ actor SegmentStore {
                                 extensionKey: kCMFormatDescriptionExtension_TransferFunction) else { return false }
                         return CFEqual(curve, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG)
                     }
-                    if !verified { result.note("Metadados HDR HLG por confirmar em \(side.ratio).") }
+                    if !verified { result.note("Metadados HDR HLG por confirmar em \(original.outputTitle(side)).") }
                 }
                 if original.profile == .mixedPro {
                     let descriptions = try await video.load(.formatDescriptions)
                     let codec = side == .horizontal ? kCMVideoCodecType_HEVC : kCMVideoCodecType_AppleProRes422LT
                     if !descriptions.contains(where: { CMFormatDescriptionGetMediaSubType($0) == codec }) {
-                        result.note("O codec do perfil ProRes LT não foi confirmado em \(side.ratio).")
+                        result.note("O codec do perfil ProRes LT não foi confirmado em \(original.outputTitle(side)).")
                     }
                 }
                 if #available(iOS 17.2, *), original.profile?.log == true {
@@ -162,12 +163,12 @@ actor SegmentStore {
                                 extensionKey: kCMFormatDescriptionExtension_LogTransferFunction) else { return false }
                         return CFEqual(flag, kCVImageBufferLogTransferFunction_AppleLog)
                     }
-                    if !verified { result.note("Metadados Apple Log por confirmar em \(side.ratio).") }
+                    if !verified { result.note("Metadados Apple Log por confirmar em \(original.outputTitle(side)).") }
                 }
                 if let profile = original.profile {
                     let expected = side.size(for: profile)
                     if size.width != expected.width || size.height != expected.height {
-                        result.note("Dimensões inesperadas em \(side.ratio).")
+                        result.note("Dimensões inesperadas em \(original.outputTitle(side)).")
                     }
                 }
                 guard try Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.tenBit == true) else {
@@ -182,11 +183,11 @@ actor SegmentStore {
                     let start = videoRange.end - CMTime(seconds: 0.25, preferredTimescale: 60_000)
                     if try !Self.readsFirstFrame(asset, track: video, video: true, log: original.profile?.tenBit == true,
                                                  from: start) {
-                        result.note("Último fragmento de \(side.ratio) por confirmar.")
+                        result.note("Último fragmento de \(original.outputTitle(side)) por confirmar.")
                     }
                 }
                 if original.duration > 0, abs(videoRange.duration.seconds - original.duration) > tolerance {
-                    result.note("Duração de vídeo inesperada em \(side.ratio).")
+                    result.note("Duração de vídeo inesperada em \(original.outputTitle(side)).")
                 }
                 guard sounds.count == 1, let audio = sounds.first,
                       try Self.readsFirstFrame(asset, track: audio, video: false) else {
@@ -195,10 +196,10 @@ actor SegmentStore {
                 let soundRange = try await audio.load(.timeRange)
                 if abs(videoRange.start.seconds - soundRange.start.seconds) > tolerance ||
                     abs(videoRange.end.seconds - soundRange.end.seconds) > tolerance {
-                    result.note("Confere o alinhamento de som em \(side.ratio).")
+                    result.note("Confere o alinhamento de som em \(original.outputTitle(side)).")
                 }
             } catch {
-                result.note("\(side.ratio) · \(error.localizedDescription)")
+                result.note("\(original.outputTitle(side)) · \(error.localizedDescription)")
             }
         }
         if durations.count == 2, abs(durations[0] - durations[1]) > tolerance {
@@ -269,10 +270,13 @@ actor SegmentStore {
         if fm.fileExists(atPath: receipt.path) { try fm.removeItem(at: receipt) }
     }
 
-    func setPhotoState(id: SegmentKey, side: VideoSide, state: PhotoState) throws -> Segment {
+    func setPhotoState(id: SegmentKey, side: VideoSide, from expected: PhotoState, state: PhotoState) throws -> Segment {
         var copy = try JSONDecoder().decode(Segment.self, from: Data(contentsOf: SegmentFiles.receipt(id)))
         guard copy.id == id, copy.playable.contains(side) else {
             throw RecordingError.storage("O vídeo já não está na biblioteca.")
+        }
+        guard (copy.exported[side] ?? .local) == expected else {
+            throw RecordingError.storage("O estado da cópia mudou. Reabre a biblioteca.")
         }
         copy.exported[side] = state
         try SegmentFiles.persist(copy)
@@ -352,6 +356,14 @@ actor StillStore {
     }
 }
 
+extension TakeDeletion {
+    var warning: String {
+        needsWarning
+            ? "Há vídeos sem cópia confirmada em Fotos. Apagar pode remover a única cópia."
+            : "Os vídeos H e V e os recibos serão removidos da app. As cópias em Fotos mantêm-se."
+    }
+}
+
 @MainActor
 final class MediaLibrary: ObservableObject {
     @Published private(set) var segments: [Segment] = []
@@ -359,13 +371,14 @@ final class MediaLibrary: ObservableObject {
     @Published private(set) var stills: [URL] = []
     @Published var message: String?
 
-    func reload() async {
+    func reload(rechecking: SegmentKey? = nil) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         stills = await StillStore.shared.files()
         do {
-            segments = try await SegmentStore.shared.load()
+            segments = try await SegmentStore.shared.load(rechecking: rechecking)
+            guard rechecking == nil else { return }
             // Takes that ended without files keep no entry. Scenes stay removable.
             let present = Set(segments.map(\.id.take))
             ProjectStore.shared.change { book in
@@ -377,13 +390,18 @@ final class MediaLibrary: ObservableObject {
         catch { message = "Não foi possível ler a biblioteca. \(error.localizedDescription)" }
     }
 
-    func export(_ id: SegmentKey, side: VideoSide, confirmUncertain: Bool = false) async {
-        guard !busy, let current = segments.first(where: { $0.id == id }),
-              current.playable.contains(side) else { return }
-        switch current.exported[side] ?? .local {
-        case .saved, .pending: return
-        case .uncertain where !confirmUncertain: return
-        default: break
+    func export(_ request: OriginalExport, confirmUncertain: Bool = false) async {
+        guard !busy else { return }
+        let id = request.id
+        guard let current = segments.first(where: { $0.id == id }),
+              request == OriginalExport(current, side: request.requestedSide),
+              request.uncertain.isEmpty || confirmUncertain else {
+            message = "Verifica o estado das cópias antes de repetir."
+            return
+        }
+        guard !request.sides.isEmpty else {
+            message = Self.originalSaveMessage(for: id, in: segments)
+            return
         }
         busy = true
         defer { busy = false }
@@ -392,45 +410,60 @@ final class MediaLibrary: ObservableObject {
             message = "A cópia ficou na app. Autoriza a adição a Fotos ou usa Partilhar."
             return
         }
-        let url = SegmentFiles.url(id, side)
-        var copied = false
-        do {
-            try await update(id, side: side, state: .pending)
-            try await PHPhotoLibrary.shared().performChanges {
-                let request = PHAssetCreationRequest.forAsset()
-                request.creationDate = current.created
-                let options = PHAssetResourceCreationOptions()
-                options.shouldMoveFile = false
-                request.addResource(with: .video, fileURL: url, options: options)
+        let results = await request.deliver(confirmUncertain: confirmUncertain) { side, state in
+            try await self.update(id, side: side, state: state)
+        } copy: { side in
+            try await PhotoDelivery.save([SegmentFiles.url(id, side)], type: .video, created: current.created)
+        }
+        let details = request.sides.map { side in
+            switch results[side] {
+            case .saved: return "\(current.outputTitle(side)) guardado em Fotos."
+            case .uncertain: return "\(current.outputTitle(side)) por confirmar. Verifica em Fotos antes de repetir."
+            default: return "Falha ao guardar o vídeo \(current.outputTitle(side)). O original continua na app."
             }
-            copied = true
-            try await update(id, side: side, state: .saved)
-            message = "\(side.label) guardado em Fotos. O original continua na app."
-        } catch {
-            try? await update(id, side: side, state: copied ? .uncertain : .local)
-            message = copied ? "Confirma em Fotos antes de repetires a exportação." :
-                "Não foi possível guardar em Fotos. O original continua na app."
+        }.joined(separator: "\n")
+        if request.requestedSide == nil {
+            message = Self.originalSaveMessage(for: id, in: segments) + "\n" + details
+        } else {
+            message = details
         }
     }
 
-    /// True when some playable side of these takes has no confirmed Photos copy.
-    func unsaved(takes: Set<UUID>) -> Bool {
-        segments.contains { segment in
-            takes.contains(segment.id.take) && segment.playable.contains { segment.exported[$0] != .saved }
+    /// Read the updated receipt after the last export, not the snapshot passed to the view.
+    nonisolated static func originalSaveMessage(for id: SegmentKey, in segments: [Segment]) -> String {
+        guard let part = segments.first(where: { $0.id == id }), !part.playable.isEmpty else {
+            return "Vídeos indisponíveis. Não foi possível confirmar a cópia em Fotos."
         }
+        if part.originalsSaved { return "Cópia dos dois vídeos em Fotos confirmada." }
+        if part.exported.values.contains(.saved) { return "Cópia de 1 de 2 vídeos em Fotos confirmada." }
+        return "Cópia em Fotos não confirmada. Verifica antes de repetir."
+    }
+
+    func deletionRequest(takes: Set<UUID>) -> TakeDeletion? {
+        let request = TakeDeletion(takes: takes, segments: segments)
+        if request == nil { message = "Seleção indisponível. Reabre a biblioteca e tenta novamente." }
+        return request
     }
 
     /// Deletes every part of the given takes from the app. Photos copies are kept.
     @discardableResult
-    func delete(takes: Set<UUID>) async -> Bool {
-        guard !busy, !takes.isEmpty else { return false }
+    func delete(takes: Set<UUID>, confirming request: TakeDeletion) async -> Bool {
+        guard !busy else { return false }
+        guard TakeDeletion(takes: takes, segments: segments) == request else {
+            message = "A seleção ou os vídeos mudaram. Confirma novamente antes de apagar."
+            return false
+        }
         busy = true
         defer { busy = false }
         var failed = 0
-        for segment in segments where takes.contains(segment.id.take) {
+        for segment in segments where request.parts.contains(segment.id) {
             do { try await SegmentStore.shared.delete(segment.id) } catch { failed += 1 }
         }
-        do { segments = try await SegmentStore.shared.load() } catch {}
+        do { segments = try await SegmentStore.shared.load() }
+        catch {
+            message = "Não foi possível verificar a biblioteca. Reabre antes de tentar novamente."
+            return false
+        }
         let remaining = Set(segments.map(\.id.take))
         ProjectStore.shared.change { book in
             for take in takes where !remaining.contains(take) { book.remove(take: take) }
@@ -460,7 +493,11 @@ final class MediaLibrary: ObservableObject {
     }
 
     private func update(_ id: SegmentKey, side: VideoSide, state: PhotoState) async throws {
-        let segment = try await SegmentStore.shared.setPhotoState(id: id, side: side, state: state)
+        guard let current = segments.first(where: { $0.id == id }) else {
+            throw RecordingError.storage("Vídeo indisponível.")
+        }
+        let segment = try await SegmentStore.shared.setPhotoState(id: id, side: side,
+            from: current.exported[side] ?? .local, state: state)
         if let position = segments.firstIndex(where: { $0.id == id }) { segments[position] = segment }
     }
 }

@@ -8,7 +8,9 @@ import Foundation
 final class ProjectStore: ObservableObject {
     static let shared = ProjectStore()
 
-    @Published private(set) var book: ProjectBook
+    @Published private(set) var book = ProjectBook()
+    @Published private(set) var warning: String?
+    private(set) var readBlocked = false
 
     private let file: URL
     private static let decoder: JSONDecoder = {
@@ -19,56 +21,76 @@ final class ProjectStore: ObservableObject {
 
     init(file: URL = URL.documentsDirectory.appendingPathComponent("Projects.json")) {
         self.file = file
-        if let data = try? Data(contentsOf: file),
-           var stored = try? Self.decoder.decode(ProjectBook.self, from: data) {
-            stored.normalize()
-            book = stored
-        } else {
-            if FileManager.default.fileExists(atPath: file.path) {
-                // Never overwrite an unreadable index. Keep it for recovery.
+        readIndex()
+    }
+
+    func retryRead() {
+        if readBlocked { readIndex() }
+    }
+
+    private func readIndex() {
+        do {
+            let data: Data
+            do { data = try Data(contentsOf: file) }
+            catch CocoaError.fileReadNoSuchFile {
+                readBlocked = false
+                warning = nil
+                return
+            }
+            do {
+                var stored = try Self.decoder.decode(ProjectBook.self, from: data)
+                stored.normalize()
+                book = stored
+                warning = nil
+            } catch is DecodingError {
                 let aside = file.deletingLastPathComponent()
                     .appendingPathComponent("Projects-damaged-\(UUID().uuidString).json")
-                try? FileManager.default.moveItem(at: file, to: aside)
+                try FileManager.default.moveItem(at: file, to: aside)
+                warning = "Índice inválido preservado para recuperação. Novo índice de projetos."
             }
-            book = ProjectBook()
+            readBlocked = false
+        } catch {
+            // Never replace a locked index or an index we failed to isolate.
+            readBlocked = true
+            warning = "Projetos inacessíveis. Alterações suspensas. Os vídeos ficam na app."
         }
     }
 
     func change(_ edit: (inout ProjectBook) -> Void) {
+        guard !readBlocked else { return }
         var copy = book
         edit(&copy)
         guard copy != book else { return }
-        book = copy
-        save()
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(copy).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            book = copy
+            warning = nil
+        } catch {
+            warning = "Alteração do projeto não guardada. Verifica o espaço e tenta novamente."
+        }
     }
 
     func begin(take: UUID) {
         change { $0.begin(take: take) }
     }
-
-    private func save() {
-        do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(book).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        } catch {
-            // The book is an index. The recordings stay valid without it.
-        }
-    }
 }
 
 /// Trims copy a range of one recording to a temporary file. Originals stay intact.
 enum TrimExport {
-    static var folder: URL {
+    static func folder(_ review: UUID) -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("Trims", isDirectory: true)
+            .appendingPathComponent(review.uuidString, isDirectory: true)
     }
 
-    static func clear() {
-        try? FileManager.default.removeItem(at: folder)
+    static func clear(_ review: UUID) {
+        try? FileManager.default.removeItem(at: folder(review))
     }
 
     /// Passthrough keeps the original quality. The cut snaps to nearby sync frames.
-    static func export(_ source: URL, trim: ProjectBook.Trim, name: String) async throws -> URL {
+    static func export(_ source: URL, trim: ProjectBook.Trim, name: String, review: UUID) async throws -> URL {
+        let folder = TrimExport.folder(review)
         let asset = AVURLAsset(url: source)
         let duration = try await asset.load(.duration).seconds
         guard let range = trim.clamped(to: duration) else {
@@ -88,16 +110,7 @@ enum TrimExport {
         session.timeRange = CMTimeRange(start: CMTime(seconds: range.start, preferredTimescale: 600),
                                         end: CMTime(seconds: range.end, preferredTimescale: 600))
         session.shouldOptimizeForNetworkUse = false
-        if #available(iOS 18, *) {
-            try await session.export(to: output, as: .mov)
-        } else {
-            session.outputURL = output
-            session.outputFileType = .mov
-            await session.export()
-            guard session.status == .completed else {
-                throw session.error ?? RecordingError.storage("Não foi possível cortar o vídeo.")
-            }
-        }
+        try await VerifiedAudioExport.writeCopy(session, to: output)
         return output
     }
 }
@@ -114,7 +127,8 @@ enum CombineExport {
     }
 
     static func export(horizontal: URL, vertical: URL, trim: ProjectBook.Trim?, layout: Layout,
-                       name: String) async throws -> URL {
+                       name: String, review: UUID) async throws -> URL {
+        let folder = TrimExport.folder(review)
         let failure = RecordingError.storage("Não foi possível combinar os dois vídeos.")
         let h = AVURLAsset(url: horizontal), v = AVURLAsset(url: vertical)
         guard let hTrack = try await h.loadTracks(withMediaType: .video).first,
@@ -137,10 +151,11 @@ enum CombineExport {
         try hTarget.insertTimeRange(range, of: hTrack, at: .zero)
         try vTarget.insertTimeRange(range, of: vTrack, at: .zero)
         // Both files carry the same microphone. Use one soundtrack.
-        if let sound = try await h.loadTracks(withMediaType: .audio).first,
-           let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            try target.insertTimeRange(range, of: sound, at: .zero)
+        guard let sound = try await h.loadTracks(withMediaType: .audio).first,
+              let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw RecordingError.audio("Não foi possível incluir o som do vídeo horizontal.")
         }
+        try target.insertTimeRange(range, of: sound, at: .zero)
         let hSize = try await hTrack.load(.naturalSize), vSize = try await vTrack.load(.naturalSize)
         let rate = try await hTrack.load(.nominalFrameRate)
         let main = layout == .horizontalMain ? hTarget : vTarget
@@ -164,8 +179,8 @@ enum CombineExport {
         video.frameDuration = CMTime(value: 1, timescale: fps)
         video.instructions = [instruction]
 
-        try FileManager.default.createDirectory(at: TrimExport.folder, withIntermediateDirectories: true)
-        let output = TrimExport.folder.appendingPathComponent(name).appendingPathExtension("mov")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let output = folder.appendingPathComponent(name).appendingPathExtension("mov")
         try? FileManager.default.removeItem(at: output)
         let bytes = [horizontal, vertical].compactMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
             .reduce(Int64(0)) { $0 + Int64($1) }

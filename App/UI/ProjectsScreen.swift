@@ -50,6 +50,7 @@ struct ProjectsScreen: View {
         }
         .scrollContentBackground(.hidden)
         .background(Palette.base)
+        .safeAreaInset(edge: .top) { ProjectNotice() }
         .navigationTitle("Projetos")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -79,12 +80,12 @@ struct ProjectsScreen: View {
                 Spacer()
                 if active {
                     Text("Ativa").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Palette.mint.opacity(0.25), in: Capsule()).foregroundStyle(Palette.mint)
+                        .background(Palette.blue.opacity(0.25), in: Capsule()).foregroundStyle(Palette.blue)
                 }
             }
         }
         .swipeActions {
-            Button("Nome") { ask(.renameScene(scene.id), scene.name) }.tint(Palette.gold)
+            Button("Nome") { ask(.renameScene(scene.id), scene.name) }.tint(Palette.lilac)
             if count == 0 {
                 Button("Remover", role: .destructive) { projects.change { $0.removeScene(scene.id) } }
             }
@@ -109,5 +110,22 @@ struct ProjectsScreen: View {
             }
         }
         self.naming = nil
+    }
+}
+
+struct ProjectNotice: View {
+    @ObservedObject private var projects = ProjectStore.shared
+
+    var body: some View {
+        if let warning = projects.warning {
+            HStack {
+                Text(warning).font(.caption)
+                if projects.readBlocked {
+                    Button("Tentar ler") { projects.retryRead() }
+                }
+            }
+            .padding(8)
+            .background(.regularMaterial)
+        }
     }
 }

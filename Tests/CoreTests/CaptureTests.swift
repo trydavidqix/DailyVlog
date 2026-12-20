@@ -6,6 +6,221 @@ import XCTest
 #endif
 
 final class CaptureTests: XCTestCase {
+    func testDualLTFramingAndBudget() throws {
+        for rotation in SensorRotation.allCases {
+            let profile = CaptureProfile.alignedProRes(rotation, quality: .proResLT)
+            XCTAssertTrue(profile.dualLT && profile.dualProRes && profile.isExact)
+            XCTAssertEqual(profile.totalBitRate, 512_000_000)
+            let frame = try Framing(sensor: Size2(3840, 2160), rotation: rotation, profile: profile)
+            XCTAssertFalse(frame.horizontal.upscales || frame.vertical.upscales)
+            XCTAssertLessThan(StorageBudget(profile: profile).minimum, StorageBudget(profile: .proRes4K).minimum)
+            for tick: Int64 in [0, 29, 30, 31, 1950, 108_000] {
+                XCTAssertTrue(StartupBuffer<Int>().protects(profile, tick: tick))
+            }
+            XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: JSONEncoder().encode(profile)), profile)
+        }
+        XCTAssertFalse(CaptureProfile.mixedPro.dualLT)
+        XCTAssertFalse(CaptureProfile(.uhd, 30, .uhd, 30, quality: .proResLT).isExact)
+        XCTAssertFalse(CaptureProfile(.uhd, 30, .hd, 30, quality: .proResLT, hdr: true).isExact)
+        XCTAssertEqual(CaptureProfile.landscapeLT.nextLower(in: [.mixed30, .economy]), .mixed30)
+    }
+
+    func testLaunchIsHD30WithoutErasingManualChoice() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for previous in [CaptureProfile.proRes4K, .mixed30, .hd60, .hd30] {
+            VideoPreference.save(previous, to: defaults)
+            XCTAssertEqual(VideoPreference.launchProfile, .hd30)
+            XCTAssertEqual(VideoPreference.read(defaults), previous)
+        }
+    }
+
+    func testShortcutsAlign4KAndRespectAvailableOutputs() {
+        let vertical = CaptureProfile(.hd, 30, .uhd, 30)
+        let options: [CaptureProfile] = [.hd30, .hd60, .mixed30, vertical]
+        XCTAssertEqual(VideoPreference.shortcuts(available: options, layout: .hv, rotation: .right),
+                       [.hd30, .hd60, vertical])
+        XCTAssertEqual(VideoPreference.shortcuts(available: options, layout: .hv, rotation: .up),
+                       [.hd30, .hd60, .mixed30])
+        XCTAssertEqual(VideoPreference.shortcuts(available: [.hd30], layout: .hv, rotation: .left), [.hd30])
+        let switched = options.map { $0.withLayout(.vh) }
+        XCTAssertEqual(VideoPreference.shortcuts(available: switched, layout: .vh, rotation: .right).last,
+                       CaptureProfile.mixed30.withLayout(.vh))
+    }
+
+    func testLTSystemHeatShedsPreviewWithoutSplittingHealthyWriters() {
+        func decision(_ system: LoadLevel, _ camera: LoadLevel, live: Bool = true,
+                      overloaded: Bool = false, lowSpace: Bool = false, profile: CaptureProfile = .landscapeLT) -> QualityDecision {
+            QualityPolicy.recording(current: profile, supported: [profile, .economy],
+                system: system, camera: camera, live: live, overloaded: overloaded, lowSpace: lowSpace)
+        }
+        XCTAssertEqual(decision(.serious, .elevated), .keep)
+        XCTAssertEqual(decision(.serious, .normal, profile: .portraitLT), .keep)
+        XCTAssertEqual(decision(.serious, .elevated, profile: .proRes4K), .reduce(.economy))
+        XCTAssertEqual(decision(.serious, .normal, live: false), .reduce(.economy))
+        XCTAssertEqual(decision(.serious, .serious), .reduce(.economy))
+        XCTAssertEqual(decision(.serious, .elevated, overloaded: true), .reduce(.economy))
+        XCTAssertEqual(decision(.serious, .elevated, lowSpace: true), .stop)
+        XCTAssertEqual(decision(.critical, .normal), .stop)
+        XCTAssertEqual(decision(.normal, .critical), .stop)
+        XCTAssertEqual(ProResPreviewBudget(load: .serious, recording: true, longTake: true).fps, 3)
+    }
+
+    func testProResPreviewBudgetFallsBeforeRecordingProfileChanges() {
+        let normal = ProResPreviewBudget(load: .normal, recording: true)
+        let warm = ProResPreviewBudget(load: .elevated, recording: true)
+        XCTAssertEqual(normal.fps, 15)
+        XCTAssertEqual(warm.fps, 10)
+        XCTAssertLessThan(warm.scale, normal.scale)
+        XCTAssertGreaterThan(warm.lightInterval, normal.lightInterval)
+        XCTAssertEqual(QualityPolicy.evaluate(current: .proRes4K, supported: [.economy, .proRes4K],
+            load: .elevated, overloaded: false, lowSpace: false), .keep)
+        XCTAssertEqual(QualityPolicy.evaluate(current: .proRes4K, supported: [.economy, .proRes4K],
+            load: .serious, overloaded: false, lowSpace: false), .reduce(.economy))
+    }
+
+    func testPressureHistorySeparatesCameraAndSystemAndSurvivesSaving() throws {
+        var record = PressureHistory()
+        record.observe(system: .normal, camera: .elevated, elapsed: 0)
+        XCTAssertNil(record.firstSeriousSeconds)
+        record.observe(system: .normal, camera: .serious, elapsed: 28.9)
+        record.observe(system: .critical, camera: .elevated, elapsed: 32)
+        let saved = try JSONDecoder().decode(PressureHistory.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(saved.peakCamera, 2)
+        XCTAssertEqual(saved.peakSystem, 3)
+        XCTAssertEqual(saved.cameraAtEnd, 1)
+        XCTAssertEqual(saved.firstSeriousSeconds, 28.9)
+        XCTAssertNotEqual(PressureHistory.cause(system: .serious, camera: .normal),
+                          PressureHistory.cause(system: .normal, camera: .serious))
+    }
+
+    func testThermalReturnRequiresTenStableSeconds() {
+        var recovery = ThermalRecovery()
+        recovery.reduced()
+        for tick in 0...9 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(tick), load: .normal, eligible: true))
+        }
+        XCTAssertFalse(recovery.shouldRestore(at: 10, load: .serious, eligible: true))
+        for tick in 11...20 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(tick), load: .elevated, eligible: true))
+        }
+        XCTAssertTrue(recovery.shouldRestore(at: 21, load: .elevated, eligible: true))
+        recovery.restored()
+        XCTAssertFalse(recovery.pending)
+    }
+
+    func testThermalReturnNeverOverridesBusyOrExplicitSelection() {
+        var recovery = ThermalRecovery()
+        for i in 0...12 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(i), load: .normal, eligible: true))
+        }
+        recovery.reduced()
+        for i in 13...40 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(i), load: .normal, eligible: i < 22))
+        }
+        XCTAssertFalse(recovery.shouldRestore(at: 41, load: .critical, eligible: true))
+        for i in 42...48 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(i), load: .normal, eligible: true))
+        }
+        XCTAssertFalse(recovery.shouldRestore(at: 70, load: .normal, eligible: true))
+        recovery.restored()
+        for i in 71...100 {
+            XCTAssertFalse(recovery.shouldRestore(at: Double(i), load: .normal, eligible: true))
+        }
+    }
+
+    func testThermalReturnBacksOffAfterRepeatedPressure() {
+        var recovery = ThermalRecovery()
+        recovery.reduced()
+        var attempts = [Int]()
+        for i in 0...75 {
+            if recovery.shouldRestore(at: Double(i), load: .normal, eligible: true) {
+                attempts.append(i)
+                recovery.restored()
+                recovery.reduced()
+            }
+        }
+        XCTAssertEqual(attempts, [10, 70])
+    }
+
+    func testProResPreferenceSurvivesRestartAndExplicitReset() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(VideoPreference.read(defaults), .hd30)
+        VideoPreference.save(.proRes4K, to: defaults)
+        XCTAssertEqual(VideoPreference.read(try XCTUnwrap(UserDefaults(suiteName: suite))), .proRes4K)
+        VideoPreference.save(.hd30, to: defaults)
+        XCTAssertEqual(VideoPreference.read(defaults), .hd30)
+    }
+
+    func testProResFallbackRequiresExplicitConfirmation() {
+        for active in [CaptureProfile.hd30, .mixed30, .mixedPro] {
+            XCTAssertTrue(VideoPreference.blocksStart(requested: .proRes4K, active: active))
+        }
+        XCTAssertFalse(VideoPreference.blocksStart(requested: .proRes4K, active: .proRes4K))
+        XCTAssertFalse(VideoPreference.blocksStart(requested: .mixed30, active: .hd30))
+    }
+
+    func testProResStartupPreservesFramesFourAndFiveWhenMetalIsFull() {
+        var buffer = StartupBuffer<Int>()
+        var sent = [Int]()
+        var busy = 0
+        for tick in 0..<5 {
+            XCTAssertTrue(buffer.protects(.proRes4K, tick: Int64(tick)))
+            XCTAssertTrue(buffer.enqueue(tick * 2000, tick: Int64(tick)))
+            if let next = buffer.next(inFlight: busy) {
+                sent.append(next.frame)
+                buffer.submitted()
+                busy += 1
+            }
+        }
+        XCTAssertEqual(sent, [0, 2000, 4000])
+        XCTAssertNil(buffer.next(inFlight: 3))
+        XCTAssertEqual(buffer.next(inFlight: 2)?.tick, 3)
+        // Simulate an unavailable writer surface. Retry the very same head.
+        XCTAssertEqual(buffer.next(inFlight: 2)?.frame, 6000)
+        while let next = buffer.next(inFlight: 2) {
+            sent.append(next.frame)
+            buffer.submitted()
+        }
+        XCTAssertEqual(sent, [0, 2000, 4000, 6000, 8000])
+        XCTAssertTrue(buffer.isEmpty)
+    }
+
+    func testStartupBoundAndDrainAcrossCutoff() {
+        var buffer = StartupBuffer<Int>()
+        XCTAssertFalse(buffer.protects(.hd30, tick: 0))
+        XCTAssertFalse(buffer.protects(.mixedPro, tick: 0))
+        XCTAssertFalse(buffer.protects(.proRes4K, tick: 30))
+        for tick in 27...29 { XCTAssertTrue(buffer.enqueue(tick, tick: Int64(tick))) }
+        XCTAssertTrue(buffer.protects(.proRes4K, tick: 30))
+        XCTAssertFalse(buffer.enqueue(30, tick: 30))
+        XCTAssertEqual(buffer.next(inFlight: 0)?.frame, 27)
+        buffer.cancel()
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertFalse(buffer.protects(.proRes4K, tick: 31))
+    }
+
+    func testPeakGuardLeavesNormalLevelsAlone() {
+        let input = SIMD2<Float>(0.5, -0.125)
+        XCTAssertEqual(VoiceFilter.protect(input), input)
+        XCTAssertEqual(VoiceFilter.protect(SIMD2<Float>(.nan, .infinity)), .zero)
+    }
+
+    func testPeakGuardKeepsStereoBalanceAndHeadroom() {
+        var last: Float = 0
+        for i in 0...2000 {
+            let level = Float(i) / 1000
+            let out = VoiceFilter.protect(SIMD2<Float>(-level, level / 2))
+            XCTAssertLessThanOrEqual(abs(out.x), 0.701)
+            XCTAssertGreaterThanOrEqual(abs(out.x), last)
+            XCTAssertEqual(out.y, -out.x / 2, accuracy: 0.00001)
+            last = abs(out.x)
+        }
+    }
+
     func testHighVolumeModeIsExplicitAndIncludesBothCopiesInStorage() throws {
         let pro = CaptureProfile.mixedPro
         XCTAssertTrue(pro.isExact)
@@ -21,7 +236,24 @@ final class CaptureTests: XCTestCase {
         XCTAssertFalse(pro.fits(under: .uhd60))
     }
 
-    func testProResHQIsOneExplicit4KProfileWithHEVCFallback() throws {
+    func testAlignedProResUsesBothCropsWithoutUpscale() throws {
+        for rotation in SensorRotation.allCases {
+            let profile = CaptureProfile.alignedHQ(rotation)
+            let frame = try Framing(sensor: Size2(3840, 2160), rotation: rotation, profile: profile)
+            XCTAssertTrue(profile.isExact)
+            XCTAssertFalse(frame.horizontal.upscales)
+            XCTAssertFalse(frame.vertical.upscales)
+            XCTAssertEqual(profile.totalBitRate, CaptureProfile.proRes4K.totalBitRate)
+            let dual = try Framing(sensor: Size2(3840, 2160), rotation: rotation, profile: .uhd30)
+            XCTAssertNotEqual(dual.horizontal.upscales, dual.vertical.upscales)
+        }
+        let portrait = CaptureProfile.portraitHQ
+        XCTAssertEqual(try JSONDecoder().decode(CaptureProfile.self, from: JSONEncoder().encode(portrait)), portrait)
+        let lower = CaptureProfile(.hd, 30, .uhd, 30)
+        XCTAssertEqual(portrait.nextLower(in: [.hd30, lower]), lower)
+    }
+
+    func testProResHQHorizontalWithHEVCFallback() throws {
         let pro = CaptureProfile.proRes4K
         XCTAssertTrue(pro.isExact)
         XCTAssertTrue(pro.quality.proRes)
@@ -275,15 +507,16 @@ extension CaptureTests {
     }
 
     func testDiskEstimateIncludesBothVideosAndAudio() {
+        XCTAssertEqual(StorageBudget.maximumPCMRate, 24_576_000)
         let hd = StorageBudget(profile: .hd30)
         XCTAssertEqual(hd.reserve, 300 * 1024 * 1024)
         XCTAssertEqual(hd.minimum, 600 * 1024 * 1024)
-        XCTAssertEqual(hd.estimatedMinutes(available: hd.reserve + 201_168_000), 1)
-        XCTAssertEqual(hd.estimatedMinutes(available: hd.reserve + 201_167_999), 0)
+        XCTAssertEqual(hd.estimatedMinutes(available: hd.reserve + 400_752_000), 1)
+        XCTAssertEqual(hd.estimatedMinutes(available: hd.reserve + 400_751_999), 0)
         let high = StorageBudget(profile: .uhd60)
-        XCTAssertEqual(high.reserve, 413_820_000)
-        XCTAssertEqual(high.minimum, 662_112_000)
-        XCTAssertEqual(high.estimatedMinutes(available: high.reserve + 993_168_000), 1)
+        XCTAssertEqual(high.reserve, 496_980_000)
+        XCTAssertEqual(high.minimum, 795_168_000)
+        XCTAssertEqual(high.estimatedMinutes(available: high.reserve + 1_192_752_000), 1)
     }
 }
 

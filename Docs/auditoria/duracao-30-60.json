@@ -1,0 +1,137 @@
+{
+  "offline": true,
+  "ffmpeg": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "rate": 48000,
+  "channels": 1,
+  "master": "pcm_f32le",
+  "export": "aac",
+  "target_bps": 160000,
+  "peak_ceiling_db": -1.0,
+  "marker_bits": 18,
+  "checks": [
+    {
+      "seconds": 1800,
+      "pcm_sha256": "ce9f9cf3183db974a59646b5f195a8ce4599b7c1f2f45eb7610db254502bcae0",
+      "aac_sha256": "1ca32683497d3d360f4e8743cf5bb01de90a827110310adab3add706fadf556f",
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.436945
+        },
+        {
+          "gain_db": -4.771732,
+          "decoded_peak4_db": -1.362721
+        }
+      ],
+      "H": {
+        "codec": "apcs",
+        "size": [
+          160,
+          90
+        ],
+        "frames": 54000,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 86400000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.73564,
+        "faults": [],
+        "video_sha256": "0922891dede356ef194e0c8cd285ef6ab4917cab154be811628c1f50cc20c6cf",
+        "original_bytes": 400712931,
+        "export_bytes": 92037633
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          90,
+          160
+        ],
+        "frames": 54000,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 86400000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.73564,
+        "faults": [],
+        "video_sha256": "802a456ec35bc1c083b0b406d19e4f401950524aa63feb7f66cfa3679fe3f015",
+        "original_bytes": 506604873,
+        "export_bytes": 197929575
+      }
+    },
+    {
+      "seconds": 3600,
+      "pcm_sha256": "e221a405451dd3c2102a89b438e2563ed4e071bc4c349d1dffa18a944b1c83de",
+      "aac_sha256": "47d0c9ddbfdf3444711282eb58a8465e64dd94916f4e3cf2cc5dcec871ce5c4c",
+      "original_peak4_db": 2.608677,
+      "attempts": [
+        {
+          "gain_db": -3.808677,
+          "decoded_peak4_db": -0.259729
+        },
+        {
+          "gain_db": -4.948948,
+          "decoded_peak4_db": -1.384706
+        }
+      ],
+      "H": {
+        "codec": "avc1",
+        "size": [
+          160,
+          90
+        ],
+        "frames": 216000,
+        "missing": [],
+        "repeats": 0,
+        "fps": 60,
+        "pcm": 172800000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.75267,
+        "faults": [],
+        "video_sha256": "e21c0878255029323b0a4c62622e83960145fe6ef72d43813e7e1d6c78b48486",
+        "original_bytes": 702046173,
+        "export_bytes": 85505780
+      },
+      "V": {
+        "codec": "avc1",
+        "size": [
+          90,
+          160
+        ],
+        "frames": 108000,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 172800000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.75267,
+        "faults": [],
+        "video_sha256": "1e1aa0bc9a506f3399f28fae06913c94ea64d455794bc442834463cc9f6e101b",
+        "original_bytes": 698924906,
+        "export_bytes": 81574481
+      }
+    }
+  ]
+}

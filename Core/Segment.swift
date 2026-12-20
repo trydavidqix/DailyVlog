@@ -50,6 +50,49 @@ struct EncoderMetrics: Codable, Sendable {
 
 enum PhotoState: String, Codable, Sendable { case local, pending, saved, uncertain }
 
+/// Snapshot the exact sides covered by the user's decision before any Photos request.
+struct OriginalExport: Equatable, Sendable {
+    let id: SegmentKey
+    let requestedSide: VideoSide?
+    let sides: [VideoSide]
+    let uncertain: [VideoSide]
+
+    init(_ segment: Segment, side: VideoSide? = nil) {
+        id = segment.id
+        requestedSide = side
+        sides = VideoSide.allCases.filter {
+            (side == nil || side == $0) && segment.playable.contains($0) &&
+            segment.exported[$0] != .saved && segment.exported[$0] != .pending
+        }
+        uncertain = sides.filter { segment.exported[$0] == .uncertain }
+    }
+
+    @MainActor
+    func deliver(confirmUncertain: Bool,
+                 update: (VideoSide, PhotoState) async throws -> Void,
+                 copy: (VideoSide) async throws -> Void) async -> [VideoSide: PhotoState] {
+        guard uncertain.isEmpty || confirmUncertain else { return [:] }
+        var results: [VideoSide: PhotoState] = [:]
+        for side in sides {
+            var copied = false
+            var pending = false
+            do {
+                try await update(side, .pending)
+                pending = true
+                try await copy(side)
+                copied = true
+                try await update(side, .saved)
+                results[side] = .saved
+            } catch {
+                let state: PhotoState = copied || uncertain.contains(side) ? .uncertain : .local
+                if pending { try? await update(side, state) }
+                results[side] = state
+            }
+        }
+        return results
+    }
+}
+
 /// Persistent receipt. A writable MOV is only a candidate until it has been
 /// reopened and its video and audio tracks have been checked individually.
 struct Segment: Codable, Identifiable, Sendable {
@@ -63,10 +106,21 @@ struct Segment: Codable, Identifiable, Sendable {
     var horizontalFrames: Int?
     var verticalFrames: Int?
     var cameraMode: String?
+    var cameraLabels: [VideoSide: String]?
+
+    func outputTitle(_ side: VideoSide) -> String {
+        let orientation = profile?.layout[side] ?? side
+        if let source = cameraLabels?[side] { return "\(source) · \(orientation.ratio)" }
+        if let profile, profile.layout != .hv {
+            return "\(side == .horizontal ? "A" : "B") · \(orientation.ratio)"
+        }
+        return orientation.ratio
+    }
     var droppedByGPU: Int?
     var droppedByEncoder: Int?
     var sourceGaps: Int?
     var encoding: EncoderMetrics?
+    var pressureHistory: PressureHistory?
     var effectiveVerticalFPS: Double { duration > 0 ? Double(verticalFrames ?? pairs) / duration : 0 }
     var effectiveHorizontalFPS: Double { duration > 0 ? Double(horizontalFrames ?? pairs) / duration : 0 }
     var cameraLosses = 0
@@ -85,6 +139,11 @@ struct Segment: Codable, Identifiable, Sendable {
     /// Timelapse speed. Absent from receipts of normal recordings.
     var timelapse: Int?
 
+    /// A playable side is not evidence that the other original reached Photos.
+    var originalsSaved: Bool {
+        !playable.isEmpty && VideoSide.allCases.allSatisfy { exported[$0] == .saved }
+    }
+
     var isComplete: Bool {
         inspected && pairs > 0 && soundPackets > 0 && issues.isEmpty &&
         VideoSide.allCases.allSatisfy { written.contains($0) && playable.contains($0) }
@@ -96,6 +155,21 @@ struct Segment: Codable, Identifiable, Sendable {
 
     mutating func note(_ problem: String) {
         if !issues.contains(problem) { issues.append(problem) }
+    }
+}
+
+/// Freeze the destructive scope and warning shown in either confirmation dialog.
+struct TakeDeletion: Equatable, Sendable {
+    let takes: Set<UUID>
+    let parts: Set<SegmentKey>
+    let needsWarning: Bool
+
+    init?(takes: Set<UUID>, segments: [Segment]) {
+        let selected = segments.filter { takes.contains($0.id.take) }
+        guard !takes.isEmpty, Set(selected.map(\.id.take)) == takes else { return nil }
+        self.takes = takes
+        parts = Set(selected.map(\.id))
+        needsWarning = selected.contains { !$0.originalsSaved }
     }
 }
 
@@ -173,6 +247,17 @@ struct ProjectBook: Codable, Equatable, Sendable {
     }
 
     func entry(_ take: UUID) -> Entry? { takes[take.uuidString] }
+
+    /// Active scene first, then the rest by recording time. Older takes have no entry.
+    func visibleTakes(in segments: [Segment], favoritesOnly: Bool) -> [UUID] {
+        var seen = Set<UUID>()
+        let ids = segments.sorted { $0.created > $1.created }
+            .compactMap { seen.insert($0.id.take).inserted ? $0.id.take : nil }
+            .filter { !favoritesOnly || entry($0)?.favorite == true }
+        let active = ids.filter { entry($0)?.scene == activeScene }
+            .sorted { (entry($0)?.number ?? 0) > (entry($1)?.number ?? 0) }
+        return active + ids.filter { entry($0)?.scene != activeScene }
+    }
 
     func title(of take: UUID) -> String? {
         guard let entry = entry(take), let scene = scene(entry.scene), let project = project(of: entry.scene) else {

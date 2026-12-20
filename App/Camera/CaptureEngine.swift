@@ -8,6 +8,12 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     private let hardware = CameraHardware()
     private let samples = DispatchQueue(label: "appcam.camera.samples", qos: .userInitiated,
                                         autoreleaseFrequency: .workItem)
+    // AVFoundation keeps delivering while the sample queue opens the two writers.
+    // Backpressure bounds retained buffers. Keep audio and video in arrival order.
+    private let delivery = DispatchQueue(label: "appcam.camera.delivery", qos: .userInitiated,
+                                         autoreleaseFrequency: .workItem)
+    private let videoSlots = DispatchSemaphore(value: 5)
+    private let audioSlots = DispatchSemaphore(value: 24)
     private let renderer: ImageRenderer
     private let feed: PreviewFeed
     private let scene = SceneAnalysis()
@@ -33,12 +39,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     private var startedAt = 0.0
     private var lastPairAt = 0.0
     private var lastMicAt = -1.0
+    private var blackMonitor = BlackPreviewMonitor()
     private var lastFrameAt = -1.0
-    private var lastPreviewAt = -1.0
+    private var previewCadence = PreviewCadence()
+    private var lastProResAnalysis = -1.0
     private var monitor = ThroughputMonitor()
     private var matcher = FrameMatcher<SensorFrame>()
     private var previousConfiguration: CameraState?
-    private var videoProfile = CaptureProfile.mixed30
+    private var recovery = ThermalRecovery()
     private var pendingStill = false
     private var lastMeterAt = -1.0
     private var clipUntil = -1.0
@@ -67,6 +75,10 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         self.feed = feed
         self.update = update
         super.init()
+        if trial == nil {
+            state.requestedVideo = VideoPreference.launchProfile
+            state.profile = state.requestedVideo
+        }
         installNotifications()
     }
 
@@ -112,7 +124,16 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 route: CameraRoute? = nil, kind: CaptureKind? = nil,
                 audio: MicrophoneChoice? = nil, wind: Bool? = nil, voice: Bool? = nil) {
         samples.async { [self] in
-            guard state.phase == .ready, !configuring else { return }
+            guard state.phase == .ready, !configuring else {
+                // A thermal reconfiguration can win the race with Apply.
+                if let profile, profile.quality.proRes, state.kind == .video, trial == nil, take == nil {
+                    state.requestedVideo = profile
+                    VideoPreference.save(profile)
+                    state.message = "Câmara em ajuste. Confere o perfil antes de gravar."
+                    publish()
+                }
+                return
+            }
             if let route, !state.capabilities.routes.contains(route) { return }
             if kind == .video && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
                 state.message = "Ativa o microfone nas Definições para gravar com áudio."
@@ -120,7 +141,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 return
             }
             previousConfiguration = state
-            if state.kind == .video { videoProfile = state.profile }
+            let wasMulti = state.route.isMulti
+            let willBeMulti = (route ?? state.route).isMulti
+            if let profile, !willBeMulti, state.kind == .video, trial == nil {
+                recovery = ThermalRecovery()
+                state.recoveringVideo = false
+                state.requestedVideo = profile
+                VideoPreference.save(profile)
+            }
             if let stabilize { state.controls.stabilize = stabilize }
             if let audio { state.controls.audioPreference = audio }
             if let wind { state.controls.windReduction = wind }
@@ -137,12 +165,28 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 if (route.secondary ?? route.primary) != (previous.secondary ?? previous.primary) {
                     state.framing.vertical = ViewCrop()
                 }
+                if route.frontAndBack || previous.frontAndBack {
+                    state.controls.zoom = 1
+                    state.framing = FrameAdjustments()
+                }
                 state.route = route
             }
             var next = profile ?? state.profile
             if let kind {
                 state.kind = kind
-                next = kind == .photo ? .uhd30 : videoProfile
+                next = kind == .photo ? .uhd30 : state.requestedVideo
+            }
+            // MultiCam has a different hardware budget. Keep the saved single-camera
+            // profile intact and never request its ProRes encoder graph here.
+            if willBeMulti && state.kind == .video {
+                if (!wasMulti || kind == .video) && (trial == nil || profile == nil) { next = .hd30 }
+            } else if wasMulti && !willBeMulti && state.kind == .video && (trial == nil || profile == nil) {
+                next = state.requestedVideo
+            }
+            if !willBeMulti || state.kind != .video { next.layout = .hv }
+            if state.route.frontAndBack && next.layout != state.profile.layout {
+                state.controls.zoom = 1
+                state.framing = FrameAdjustments()
             }
             if state.kind == .photo || state.route.isMulti || (route != nil && state.route.primary == .front) {
                 next.log = false
@@ -233,7 +277,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     func reframe(_ side: VideoSide, zoom: Double) {
         samples.async { [self] in
             guard state.phase.takesInput, zoom.isFinite, let minimum = state.minimumCrop[side] else { return }
-            let target = CropGeometry.clamp(zoom, minimum, 4)
+            let target = CropGeometry.clamp(zoom, trial == nil ? 1 : minimum, 4)
             state.framing[side].zoom = abs(target - 1) < 0.012 ? 1 : target
             publish()
         }
@@ -316,13 +360,22 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                           adjustments: pair.adjustments, noiseStrength: pair.noiseStrength)
     }
 
-    func record() {
+    func record(consent: UpscaleConsent? = nil, expected: TrialStep? = nil) {
         samples.async { [self] in
+            if let expected, let trial,
+               state.profile != expected.profile || state.route != expected.route || !state.canStart || configuring {
+                let refused = TrialResult(profile: expected.profile.label, status: "unavailable")
+                DispatchQueue.main.async { trial.completed(refused) }
+                return
+            }
             guard state.kind == .video, state.canStart, take == nil, !configuring else { return }
             terminalError = nil
             pausedForLifecycle = false
             receipts.removeAll()
             take = TakeSequence(orientation: state.conditions.rotation)
+            if trial == nil {
+                take?.upscaleConsent = consent ?? UpscaleConsent(profile: state.profile, enlarged: [])
+            }
             state.take = take?.key.take
             state.finishedTake = nil
             state.message = nil
@@ -334,6 +387,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             state.actualFPS = 0
             state.part = 1
             refreshOrientationAndArm()
+            // Developer smoke test: a visible recording still requires the record button.
+            if trial == nil, ProcessInfo.processInfo.arguments.contains("-AppCamTenSecondLimit"),
+               let id = state.take {
+                samples.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in
+                    guard let self, self.state.take == id, self.state.phase.canStop else { return }
+                    self.close()
+                }
+            }
         }
     }
 
@@ -374,6 +435,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         }
     }
 
+    func restartBlackPreview() {
+        samples.async { [self] in
+            guard wantsPreview, running, !configuring, state.phase == .ready,
+                  state.blackPreview, take == nil, !summarizing, !pendingStill, trial == nil else { return }
+            configure(state.profile)
+        }
+    }
+
     func dismissMessage() {
         samples.async { [self] in
             if state.phase != .failed { state.message = nil; publish() }
@@ -386,7 +455,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         guard wantsPreview, !configuring else { return }
         configuring = true
         matcher = FrameMatcher()
-        lastPreviewAt = -1
+        previewCadence = PreviewCadence()
         state.audioLevel = 0
         state.audioClipped = false
         clipUntil = -1
@@ -395,6 +464,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         state.sourceSize = nil
         state.scaledSide = nil
         state.enlargedOutputs = []
+        state.cropDetail = [:]
         state.minimumCrop = [:]
         state.motionAvailable = scene.supportsMotion
         state.movement = nil
@@ -403,6 +473,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         state.histogram = []
         state.scene = .balanced
         denoise = 0
+        blackMonitor = BlackPreviewMonitor()
+        state.blackPreview = false
         state.videoReady = false
         state.audioReady = false
         lastFrameAt = -1
@@ -419,7 +491,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                     throw RecordingError.camera("O iPhone não conseguiu preparar o processamento Metal.")
                 }
                 let setup = try hardware.start(requested: requested, route: route, kind: kind,
-                                               controls: controlsForStart, delegate: self, samples: samples)
+                                               controls: controlsForStart, delegate: self, samples: delivery)
                 if adapting && !setup.0.fits(under: requested) {
                     throw RecordingError.capacity("A câmara não admite uma redução segura.")
                 }
@@ -428,6 +500,14 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                     running = true
                     previousConfiguration = nil
                     state.profile = setup.0
+                    if state.kind == .video {
+                        if !state.profileBlocked {
+                            recovery.restored()
+                        } else if setup.1.thermalReduction {
+                            recovery.reduced()
+                        }
+                        state.recoveringVideo = recovery.pending && setup.1.profiles.contains(state.requestedVideo)
+                    }
                     if let seconds = state.controls.shutter, let range = setup.1.shutter {
                         state.controls.shutter = min(range.upperBound, max(range.lowerBound, seconds))
                     } else { state.controls.shutter = nil; state.controls.iso = nil }
@@ -469,7 +549,9 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                         summarize()
                     } else if wantsPreview, let previous = previousConfiguration {
                         previousConfiguration = nil
+                        let intent = state.requestedVideo
                         state = previous
+                        state.requestedVideo = intent
                         state.message = error.localizedDescription + " Reposto o modo anterior."
                         configure(previous.profile)
                     } else if wantsPreview { fail(error.localizedDescription) }
@@ -486,6 +568,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         running = false
         timer?.cancel()
         timer = nil
+        blackMonitor = BlackPreviewMonitor()
+        state.blackPreview = false
         state.videoReady = false
         state.audioReady = false
         matcher = FrameMatcher()
@@ -546,6 +630,16 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        let slots = output is AVCaptureAudioDataOutput ? audioSlots : videoSlots
+        slots.wait()
+        samples.async { [self] in
+            defer { slots.signal() }
+            consume(output, sampleBuffer, connection)
+        }
+    }
+
+    private func consume(_ output: AVCaptureOutput, _ sampleBuffer: CMSampleBuffer,
+                         _ connection: AVCaptureConnection) {
         guard running, !configuring, CMSampleBufferDataIsReady(sampleBuffer) else { return }
         do {
             if output === hardware.audio {
@@ -560,9 +654,12 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 }
                 if state.phase == .arming, !waitingForRotation, recorder == nil, let take {
                     let directory = try trial?.prepare() ?? SegmentFiles.prepare(profile: state.profile)
+                    let labels: [VideoSide: String]? = state.route.isMulti
+                        ? [.horizontal: state.route.cameraName(.horizontal), .vertical: state.route.cameraName(.vertical)] : nil
                     if trial == nil {
                         var receipt = Segment(id: take.key, created: Date(), profile: state.profile)
                         receipt.cameraMode = state.route.label
+                        receipt.cameraLabels = labels
                         receipt.reason = "Tomada interrompida. A verificar os fragmentos disponíveis."
                         try SegmentFiles.persist(receipt)
                     }
@@ -572,7 +669,9 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                         AudioPipeline.silent(like: sampleBuffer, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
                     let current = try PairRecorder(key: take.key, directory: directory, profile: state.profile,
                         firstAudio: opening, renderer: renderer, queue: samples, live: true,
-                        cameraMode: state.route.label, timelapse: lapse?.speed, enhanceVoice: state.controls.voiceEnhancement, onFailure: { [weak self] error in self?.handle(error) })
+                        cameraMode: state.route.label, cameraLabels: labels, timelapse: lapse?.speed,
+                        enhanceVoice: state.controls.voiceEnhancement, onFailure: { [weak self] error in self?.handle(error) })
+                    if take.key.number == 1 { current.startConsent = take.upscaleConsent }
                     current.onCommit = { [weak self] in
                         guard let self else { return }
                         self.lastPairAt = self.now
@@ -600,9 +699,12 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             let secondary = output === hardware.otherVideo
             guard output === hardware.video || secondary, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let time = now
-            let show = time - lastPreviewAt >= 0.90 / Double(state.previewRate)
+            // Gate a matched pair once, using the primary sample's clock.
+            let showSingle = !state.route.isMulti && previewCadence.accepts(
+                pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds,
+                sourceRate: state.profile.fps, limit: state.previewRate)
             let writing = recorder != nil && [.arming, .recording, .resuming].contains(state.phase)
-            guard show || writing || pendingStill || state.route.isMulti else { return }
+            guard showSingle || writing || pendingStill || state.route.isMulti else { return }
             let width = CVPixelBufferGetWidth(pixel)
             let height = CVPixelBufferGetHeight(pixel)
             let side: VideoSide = secondary ? .vertical : .horizontal
@@ -618,19 +720,19 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 }
                 return
             }
-            if state.profile.log && !PlaneRenderer.hasLog(pixel) {
-                if writing { throw RecordingError.camera("O iPhone interrompeu o sinal Apple Log.") }
+            if (state.profile.log && !PlaneRenderer.hasLog(pixel)) ||
+                (state.profile.hdr && !PlaneRenderer.hasHLG(pixel)) {
+                let signal = state.profile.log ? "Apple Log" : "HDR"
+                switch state.phase.signalLoss(hasTake: take != nil, hasRecorder: recorder != nil,
+                                              draining: recorder?.draining == true) {
+                case .ignore: return
+                case .stopTake: throw RecordingError.camera("O iPhone interrompeu o sinal \(signal).")
+                case .restoreSDR: break
+                }
                 var sdr = state.profile
                 sdr.log = false
-                state.message = "O sinal Apple Log não foi confirmado. Reposto SDR."
-                configure(sdr)
-                return
-            }
-            if state.profile.hdr && !PlaneRenderer.hasHLG(pixel) {
-                if writing { throw RecordingError.camera("O iPhone interrompeu o sinal HDR.") }
-                var sdr = state.profile
                 sdr.hdr = false
-                state.message = "O sinal HDR não foi confirmado. Reposto SDR."
+                state.message = "O sinal \(signal) não foi confirmado. Reposto SDR."
                 configure(sdr)
                 return
             }
@@ -650,6 +752,8 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
             } else {
                 pair = SensorPair(first: sensor, second: nil)
             }
+            let show = showSingle || (state.route.isMulti && previewCadence.accepts(
+                pts: pair.first.pts.seconds, sourceRate: state.profile.fps, limit: state.previewRate))
             compose(&pair, time: time, analyze: show)
             lastFrameAt = time
             if writing {
@@ -679,13 +783,16 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 state.scaledSide = frame.enlarged
                 for view in VideoSide.allCases {
                     let plan = frame.geometry(view)[view]
-                    state.minimumCrop[view] = ViewCrop.minimum(source: plan.source, output: plan.output)
+                    state.minimumCrop[view] = trial == nil ? 1 : ViewCrop.minimum(source: plan.source, output: plan.output)
                     state.framing[view].zoom = plan.zoom
-                    if plan.upscales { state.enlargedOutputs.insert(view) }
+                    if plan.upscales {
+                        let detail = plan.sourceDetail
+                        state.cropDetail[view] = "\(Int(detail.width.rounded()))×\(Int(detail.height.rounded()))"
+                        state.enlargedOutputs.insert(view)
+                    }
                     else { state.enlargedOutputs.remove(view) }
                 }
                 feed.publish(frame)
-                lastPreviewAt = time
                 if pendingStill { saveStill(frame.forPhoto(reduceNoise: pair.noiseStrength > 0)) }
             }
         } catch { handle(error) }
@@ -706,7 +813,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
                 state.tracking[key] = nil
             }
         }
-        let clean = single && state.profile.fps <= 30 && !state.profile.tenBit &&
+        let clean = state.proResBudget == nil && single && state.profile.fps <= 30 && !state.profile.tenBit &&
             state.profile.quality != .eco && state.conditions.load == .normal
         let strength: Float = clean && state.scene == .low ? 0.34 : 0
         denoise = clean ? denoise + 0.12 * (strength - denoise) : 0
@@ -714,6 +821,7 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         let roll = scene.roll(time: time, enabled: state.correctHorizon && !pressure)
         state.levelAngle = roll.guide
         if state.phase == .ready { state.movement = scene.intensity }
+        if trial == nil { state.framing.fillOutputs() }
         pair.adjustments = state.framing
         for key in keys {
             let position = followers[key]?.advance(time: time) ?? Point2(0.5, 0.5)
@@ -736,7 +844,11 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
         guard analyze, !pressure, trial?.allowsAnalysis != false else { return }
         let token = generation
         let detect = state.followEnabled
-        let reduce = state.profile.fps >= 50 || state.route.isMulti || state.profile.quality == .eco ||
+        if let budget = state.proResBudget, !detect {
+            guard time - lastProResAnalysis >= budget.lightInterval else { return }
+            lastProResAnalysis = time
+        }
+        let reduce = state.proResBudget != nil || state.profile.fps >= 50 || state.route.isMulti || state.profile.quality == .eco ||
                      state.conditions.load >= .elevated
         scene.analyze(pair, time: time, detect: detect, lowCost: reduce,
                       renderer: renderer, returnOn: samples) { [weak self] key, rotation, result in
@@ -748,6 +860,12 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
     private func receiveAnalysis(_ result: SceneAnalysis.Result, for key: VideoSide,
                                  rotation: SensorRotation, timestamp: Double) {
         if let light = result.light {
+            if state.phase == .ready && trial == nil {
+                state.blackPreview = blackMonitor.update(light, at: timestamp)
+            } else {
+                blackMonitor = BlackPreviewMonitor()
+                state.blackPreview = false
+            }
             state.histogram = state.showHistogram ? light.display : []
             state.scene = state.scene.update(luma: light.average, iso: Double(state.conditions.iso),
                                              exposure: state.conditions.shutter)
@@ -790,10 +908,12 @@ final class CaptureEngine: NSObject, CameraHardware.Delegate, @unchecked Sendabl
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        guard running, !configuring, output === hardware.video || output === hardware.otherVideo else { return }
         let reason = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
                                      attachmentModeOut: nil) as? String
-        recorder?.cameraDrop(discontinuity: reason == (kCMSampleBufferDroppedFrameReason_Discontinuity as String))
+        samples.async { [self] in
+            guard running, !configuring, output === hardware.video || output === hardware.otherVideo else { return }
+            recorder?.cameraDrop(discontinuity: reason == (kCMSampleBufferDroppedFrameReason_Discontinuity as String))
+        }
     }
 }
 
@@ -827,10 +947,14 @@ private extension CaptureEngine {
     func close(reason: String? = nil, problem: String? = nil, reduceTo: CaptureProfile? = nil) {
         guard take != nil, !summarizing else { return }
         if let reduceTo, trial == nil {
-            take?.requestLower(reduceTo, current: state.profile)
+            take?.requestLower(reduceTo, current: state.profile, hasVideo: recorder?.hasVideo == true)
+            if take?.stopRequested == true, terminalError == nil, state.profile.quality.proRes {
+                terminalError = "O ProRes não arrancou. Tenta novamente ou escolhe outro perfil em Saídas."
+            }
         } else {
             take?.stop()
             if let problem { terminalError = problem }
+            if reduceTo != nil && trial != nil { terminalError = reason ?? "Redução de perfil" }
         }
         if configuring || recorder?.draining == true {
             if take?.stopRequested == true { state.phase = .closing; publish() }
@@ -1023,6 +1147,7 @@ private extension CaptureEngine {
                                              load: state.conditions.load) {
                 case .keep: break
                 case .reduce(let safe):
+                    if state.kind == .video && state.requestedVideo.quality.proRes { recovery.reduced() }
                     state.message = "Pressão elevada. Pré-visualização ajustada para \(safe.label)."
                     configure(safe)
                     return
@@ -1030,6 +1155,15 @@ private extension CaptureEngine {
                     fail("Pressão excessiva. Deixa o iPhone arrefecer.")
                     return
                 }
+            }
+            let eligible = state.phase == .ready && state.profileBlocked && wantsPreview &&
+                take == nil && !summarizing && !pendingStill && !configuring && trial == nil &&
+                state.videoReady && state.audioReady && state.capabilities.profiles.contains(state.requestedVideo)
+            if recovery.shouldRestore(at: time, load: state.conditions.load, eligible: eligible) {
+                previousConfiguration = state
+                state.message = nil
+                configure(state.requestedVideo)
+                return
             }
             if state.phase == .ready && time - startedAt > 6 && (!state.videoReady || (state.kind == .video && !state.audioReady)) {
                 fail(state.videoReady ? "Sem som do microfone. Confere a entrada e tenta novamente." :
@@ -1040,6 +1174,7 @@ private extension CaptureEngine {
             return
         }
         let conditions = state.conditions
+        recorder?.observePressure(system: conditions.system, camera: conditions.camera)
         var overloaded = false
         if let segment = recorder?.segment {
             state.elapsed = (take?.previousSeconds ?? 0) + segment.duration
@@ -1070,12 +1205,17 @@ private extension CaptureEngine {
             return
         }
         let lowSpace = StorageBudget(profile: state.profile).mustStop(available: conditions.availableBytes)
-        let decision = QualityPolicy.evaluate(current: state.profile, supported: state.capabilities.profiles,
-                                              load: conditions.load, overloaded: overloaded, lowSpace: lowSpace)
+        let decision = QualityPolicy.recording(current: state.profile, supported: state.capabilities.profiles,
+            system: conditions.system, camera: conditions.camera,
+            live: state.phase == .recording && retimer == nil && trial == nil,
+            overloaded: overloaded, lowSpace: lowSpace)
         switch decision {
         case .keep: publish()
         case .reduce(let next):
-            let why = conditions.load >= .serious ? "Pressão térmica ou da câmara" : "Cadência insuficiente"
+            if conditions.load >= .serious && state.requestedVideo.quality.proRes { recovery.reduced() }
+            let why = conditions.load >= .serious
+                ? PressureHistory.cause(system: conditions.system, camera: conditions.camera)
+                : "Cadência insuficiente"
             close(reason: why, reduceTo: next)
         case .stop:
             let reason = lowSpace ? "Pouco espaço livre." :

@@ -35,6 +35,16 @@ final class PairRecorderTests: XCTestCase {
         return bytes
     }
     private func audioPacket(pts:Double,index:Int) throws -> CMSampleBuffer {
+        try audioPacket(start: Int((pts * 48_000).rounded()), sampleOffset: index * 1600, marked: false)
+    }
+
+    private func markerPacket(_ tick: Int, fps: Int = 30, pause: Int = 0, gain: Float = 1) throws -> CMSampleBuffer {
+        let step = SyncProbe.rate / fps
+        return try audioPacket(start: 4_800_000 + (tick + pause) * step,
+                               sampleOffset: tick * step, marked: true, gain: gain)
+    }
+
+    private func audioPacket(start: Int, sampleOffset: Int, marked: Bool, gain: Float = 1) throws -> CMSampleBuffer {
         let count = 1600
         var asbd = AudioStreamBasicDescription(mSampleRate:48000,mFormatID:kAudioFormatLinearPCM,
             mFormatFlags:kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,mBytesPerPacket:4,
@@ -47,7 +57,8 @@ final class PairRecorderTests: XCTestCase {
             blockLength:count*4,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,
             dataLength:count*4,flags:0,blockBufferOut:&block),noErr)
         let data: [Float] = (0..<count).map { (sample: Int) -> Float in
-            let sampleIndex = index * count + sample
+            let sampleIndex = sampleOffset + sample
+            if marked { return gain * SyncProbe.sample(sampleIndex) }
             let position = Double(sampleIndex)
             let phase: Double = position * 2.0 * Double.pi * 440.0 / 48_000.0
             return Float(sin(phase) * 0.2)
@@ -58,7 +69,9 @@ final class PairRecorderTests: XCTestCase {
         }
         XCTAssertEqual(status,noErr)
         var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:48000),
-            presentationTimeStamp:CMTime(seconds:pts,preferredTimescale:48000),decodeTimeStamp:.invalid)
+            // CMTime(seconds:) can truncate 1/30 s steps to the previous PCM sample.
+            presentationTimeStamp: CMTime(value: Int64(start), timescale: 48000),
+            decodeTimeStamp: .invalid)
         var sampleSize = 4
         var result: CMSampleBuffer?
         XCTAssertEqual(CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,
@@ -112,13 +125,32 @@ final class PairRecorderTests: XCTestCase {
     }
 
     func testSimultaneousMoviesAtNonzeroTime() async throws {
+        try await checkMarkedPair(count: 32)
+        #if os(macOS)
+        if ProcessInfo.processInfo.environment["APPCAM_LONG_SYNC"] == "1" {
+            for seconds in [65, 66] {
+                try await checkMarkedPair(count: seconds * 30)
+                print("APPCAM_OFFLINE_SYNC frames=\(seconds * 30) rate=48000 pcm=\(seconds * 48_000)")
+            }
+        }
+        if ProcessInfo.processInfo.environment["APPCAM_LEVELS"] == "1" {
+            for enhance in [false, true] {
+                try await checkMarkedPair(count: 1980, gain: 4, enhance: enhance)
+                print("APPCAM_LEVELS frames=1980 gain=4 voice=\(enhance)")
+            }
+        }
+        #endif
+    }
+
+    private func checkMarkedPair(count: Int, gain: Float = 1, enhance: Bool = false) async throws {
         let renderer = try makeRenderer()
         let queue = DispatchQueue(label: "appcam.tests.pair")
         let folder = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
         let key = SegmentKey()
         let recorder = try PairRecorder(key: key, directory: folder, profile: .hd30,
-                                        firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue)
+                                        firstAudio: markerPacket(0, gain: gain), renderer: renderer,
+                                        queue: queue, enhanceVoice: enhance)
         let base = pattern(width: 3840, height: 2160)
         // A stabilized callback can deliver a pre-take picture after audio.
         let early = try renderer.compose(base, rotation: .up, profile: .hd30)
@@ -127,13 +159,19 @@ final class PairRecorderTests: XCTestCase {
                                       duration: CMTime(value: 1, timescale: 30))
             XCTAssertFalse(recorder.hasVideo)
         }
-        let count = 18
         for index in 0..<count {
             let time = CMTime(value: Int64(3000 + index), timescale: 30)
-            let mark = CIImage(color: index.isMultiple(of: 2) ? .white : .black)
-                .cropped(to: CGRect(x: 1800, y: 960, width: 240, height: 240))
-            let frame = try renderer.compose(mark.composited(over: base), rotation: .up, profile: .hd30)
-            let packet = try audioPacket(pts: time.seconds, index: index)
+            var image = base
+            let code = SyncProbe.word(index)
+            for bit in (0..<16).reversed() {
+                let r = Double(bit + 1) * 32
+                let color: CIColor = code & (1 << bit) == 0 ? .black : .white
+                image = CIImage(color: color)
+                    .cropped(to: CGRect(x: 1920 - r, y: 1080 - r, width: 2 * r, height: 2 * r))
+                    .composited(over: image)
+            }
+            let frame = try renderer.compose(image, rotation: .up, profile: .hd30)
+            let packet = try markerPacket(index, gain: gain)
             try queue.sync {
                 if index > 0 { try recorder.receiveAudio(packet) }
                 try recorder.receiveVideo(frame, at: time, duration: CMTime(value: 1, timescale: 30))
@@ -147,8 +185,9 @@ final class PairRecorderTests: XCTestCase {
         XCTAssertEqual(result.pairs, count)
         XCTAssertEqual(result.soundPackets, count)
         XCTAssertTrue(result.issues.isEmpty, result.issues.description)
-        XCTAssertEqual(result.duration, 0.6, accuracy: 1.0 / 60_000)
+        XCTAssertEqual(result.duration, Double(count) / 30, accuracy: 1.0 / 60_000)
         var timelines: [[CMTime]] = []
+        var offsets = [[Int]]()
         for side in VideoSide.allCases {
             let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
@@ -157,6 +196,8 @@ final class PairRecorderTests: XCTestCase {
             XCTAssertEqual(audioTracks.count, 1)
             let video = try XCTUnwrap(videoTracks.first)
             let audio = try XCTUnwrap(audioTracks.first)
+            let formats = try await audio.load(.formatDescriptions)
+            XCTAssertEqual(CMFormatDescriptionGetMediaSubType(try XCTUnwrap(formats.first)), kAudioFormatLinearPCM)
             let size = try await video.load(.naturalSize)
             let target = side.size(for: .hd30)
             XCTAssertEqual(size, CGSize(width: target.width, height: target.height))
@@ -165,12 +206,68 @@ final class PairRecorderTests: XCTestCase {
             XCTAssertEqual(picture.start.seconds, 0, accuracy: 0.001)
             XCTAssertEqual(sound.start.seconds, picture.start.seconds, accuracy: 1.0 / 30)
             XCTAssertEqual(sound.end.seconds, picture.end.seconds, accuracy: 1.0 / 30)
-            let times = try decodedTimes(asset: asset, track: video, side: side, renderer: renderer)
+            let framing = try Framing(sensor: Size2(3840, 2160), rotation: .up, profile: .hd30)
+            let times = try decodedTimes(asset: asset, track: video, side: side, plan: framing[side],
+                                         pitch: 32, fps: 30, stride: 1)
             XCTAssertEqual(times.count, count)
             timelines.append(times)
-            try verifySound(asset: asset, track: audio)
+            offsets.append(try verifySound(asset: asset, track: audio, side: side, ticks: count, fps: 30,
+                                           originalGain: enhance ? nil : gain))
         }
+        try compareAudio(offsets, ticks: count)
         XCTAssertEqual(timelines.first, timelines.last)
+        let originals = VideoSide.allCases.map { folder.appendingPathComponent(key.videoName($0)) }
+        if count == 32 {
+            let measured = try await VerifiedAudioExport.calibrationPeak(originals[0], originals[1]) { false }
+            XCTAssertGreaterThan(measured, 0)
+            do {
+                _ = try await VerifiedAudioExport.calibrationPeak(originals[0], originals[1]) { true }
+                XCTFail("Cancelled checks must not return a peak")
+            } catch is CancellationError {}
+            let scratch = folder.appendingPathComponent("FailedDelivery")
+            let fm = FileManager.default
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            let keep = scratch.appendingPathComponent("existing.mov")
+            let marker = Data("preserve".utf8)
+            try marker.write(to: keep)
+            let broken = folder.appendingPathComponent("broken.mov")
+            try Data([0, 1, 2]).write(to: broken)
+            do {
+                _ = try await VerifiedAudioExport.export([originals[0], broken], in: scratch)
+                XCTFail("An unreadable second input must not yield a partial export")
+            } catch {
+                XCTAssertFalse(error is CancellationError)
+            }
+            let cancelled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await VerifiedAudioExport.export(originals, in: scratch)
+            }
+            do {
+                _ = try await cancelled.value
+                XCTFail("A cancelled export must not deliver files")
+            } catch is CancellationError {}
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: scratch.path), ["existing.mov"])
+            XCTAssertEqual(try Data(contentsOf: keep), marker)
+            try fm.removeItem(at: broken)
+        }
+        let copies = try await VerifiedAudioExport.export(originals, in: folder.appendingPathComponent("Delivery"))
+        XCTAssertEqual(copies.count, 2)
+        var exported = [[Int]]()
+        for (side, url) in zip(VideoSide.allCases, copies) {
+            let copy = AVURLAsset(url: url)
+            let tracks = try await copy.loadTracks(withMediaType: .audio)
+            let audio = try XCTUnwrap(tracks.first)
+            let formats = try await audio.load(.formatDescriptions)
+            XCTAssertEqual(CMFormatDescriptionGetMediaSubType(try XCTUnwrap(formats.first)), kAudioFormatMPEG4AAC)
+            exported.append(try verifySound(asset: copy, track: audio, side: side, ticks: count, fps: 30))
+            let videos = try await copy.loadTracks(withMediaType: .video)
+            let framing = try Framing(sensor: Size2(3840, 2160), rotation: .up, profile: .hd30)
+            let times = try decodedTimes(asset: copy, track: XCTUnwrap(videos.first), side: side,
+                                         plan: framing[side], pitch: 32, fps: 30, stride: 1)
+            XCTAssertEqual(times, timelines[exported.count - 1])
+        }
+        try compareAudio(exported, ticks: count)
+        XCTAssertTrue(originals.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
         #if os(iOS)
         // Simulate an interrupted write with real MOVs and an unfinished index.
         // The entire folder is isolated from the owner's actual recordings.
@@ -183,16 +280,36 @@ final class PairRecorderTests: XCTestCase {
         XCTAssertEqual(pair.id, key)
         XCTAssertEqual(Set(pair.playable), Set(VideoSide.allCases))
         XCTAssertEqual(pair.exported[.horizontal], .uncertain)
-        XCTAssertEqual(pair.duration, 0.6, accuracy: 1.0 / 30)
+        XCTAssertEqual(pair.duration, Double(count) / 30, accuracy: 1.0 / 30)
         XCTAssertTrue(pair.issues.isEmpty, pair.issues.description)
         XCTAssertFalse(pair.isComplete)
         let canExport = await SegmentStore.shared.autoExport(pair)
         XCTAssertFalse(canExport)
+
+        let verticalURL = folder.appendingPathComponent(key.videoName(.vertical))
+        let backup = folder.appendingPathComponent("vertical.tmp")
+        try FileManager.default.moveItem(at: verticalURL, to: backup)
+        let missing = try await SegmentStore.shared.load(in: folder)
+        XCTAssertEqual(missing.first?.playable, [.horizontal])
+        try Data([0, 1, 2]).write(to: verticalURL)
+        let invalid = try await SegmentStore.shared.load(in: folder, rechecking: key)
+        XCTAssertEqual(invalid.first?.playable, [.horizontal])
+        try FileManager.default.removeItem(at: verticalURL)
+        try FileManager.default.moveItem(at: backup, to: verticalURL)
+        for retry in [true, false, false] {
+            let reopened = try await SegmentStore.shared.load(in: folder, rechecking: retry ? key : nil)
+            let restored = try XCTUnwrap(reopened.first)
+            XCTAssertEqual(Set(restored.playable), Set(VideoSide.allCases))
+            XCTAssertEqual(restored.exported, pair.exported)
+            XCTAssertTrue(restored.issues.contains("Falta o ficheiro \(VideoSide.vertical.ratio)."))
+        }
         #endif
     }
 
+    /// Sample the 16 concentric bands along the horizontal radius. A quarter turn
+    /// leaves their order intact, including in the narrow central portrait crop.
     private func decodedTimes(asset: AVAsset, track: AVAssetTrack, side: VideoSide,
-                              renderer: ImageRenderer) throws -> [CMTime] {
+                              plan: CropPlan, pitch: Double, fps: Int, stride: Int) throws -> [CMTime] {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
@@ -203,44 +320,106 @@ final class PairRecorderTests: XCTestCase {
         var times: [CMTime] = []
         while let sample = output.copyNextSampleBuffer() {
             let pixels = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
-            let image = CIImage(cvPixelBuffer: pixels)
-            let center = side.size(for: .hd30).center
-            let rgba = pixel(image, center, renderer: renderer)
-            if times.count.isMultiple(of: 2) { XCTAssertGreaterThan(rgba[0], 200) }
-            else { XCTAssertLessThan(rgba[0], 45) }
+            guard CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else {
+                throw RecordingError.camera("Sem acesso aos píxeis.")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels))
+            let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+            let row = base.advanced(by: (height / 2) * CVPixelBufferGetBytesPerRow(pixels))
+            var cells: [UInt8] = []
+            for bit in 0..<16 {
+                let x = width / 2 + Int((Double(bit) + 0.5) * pitch * plan.scale)
+                guard x < width else { throw RecordingError.camera("Marcador fora do recorte.") }
+                cells.append(row.load(fromByteOffset: 4 * x + 1, as: UInt8.self))
+            }
+            let tick = times.count * stride
+            XCTAssertEqual(SyncProbe.identity(cells), tick, "\(side.label), imagem \(times.count)")
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-            XCTAssertEqual(pts.seconds, Double(times.count) / 30, accuracy: 1.0 / 60_000)
+            XCTAssertEqual(pts.seconds, Double(tick) / Double(fps), accuracy: 1.0 / 60_000, side.label)
             times.append(pts)
         }
         XCTAssertEqual(reader.status, .completed)
         return times
     }
 
-    private func verifySound(asset: AVAsset, track: AVAssetTrack) throws {
+    private func verifySound(asset: AVAsset, track: AVAssetTrack, side: VideoSide,
+                             ticks: Int, fps: Int, originalGain: Float? = nil) throws -> [Int] {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
+            AVLinearPCMIsBigEndianKey: false
         ])
         guard reader.canAdd(output) else { throw RecordingError.audio("Sem leitor de som.") }
         reader.add(output)
         XCTAssertTrue(reader.startReading())
-        var peak = 0
-        var sampleCount = 0
+        var pcm: [Float] = []
+        var first: Int?
         while let packet = output.copyNextSampleBuffer() {
+            let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(packet))
+            let asbd = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(format)).pointee
+            guard asbd.mSampleRate == 48_000, asbd.mChannelsPerFrame == 1, asbd.mBytesPerFrame == 4,
+                  asbd.mFormatID == kAudioFormatLinearPCM, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            else { throw RecordingError.audio("PCM inesperado em \(side.label).") }
+            let pts = CMSampleBufferGetPresentationTimeStamp(packet)
+            guard pts.isNumeric else { throw RecordingError.audio("PTS de áudio inválido.") }
+            let start = Int((pts.seconds * 48_000).rounded())
+            if first == nil { first = start }
+            XCTAssertEqual(start, (first ?? 0) + pcm.count, "\(side.label) · lacuna ou sobreposição PCM")
             let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(packet))
-            let bytes = CMBlockBufferGetDataLength(block)
-            var pcm = [Int16](repeating: 0, count: bytes / 2)
-            let code = pcm.withUnsafeMutableBytes { region in
-                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes, destination: region.baseAddress!)
+            let count = CMSampleBufferGetNumSamples(packet)
+            guard count > 0, CMBlockBufferGetDataLength(block) == count * 4 else {
+                throw RecordingError.audio("Contagem PCM inválida.")
+            }
+            var part = [Float](repeating: 0, count: count)
+            let code = part.withUnsafeMutableBytes { region in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: region.count, destination: region.baseAddress!)
             }
             XCTAssertEqual(code, noErr)
-            peak = max(peak, pcm.map { abs(Int($0)) }.max() ?? 0)
-            sampleCount += pcm.count
+            pcm.append(contentsOf: part)
         }
-        XCTAssertGreaterThan(peak, 1_000)
-        XCTAssertEqual(Double(sampleCount) / 48_000, 0.6, accuracy: 1.0 / 30)
         XCTAssertEqual(reader.status, .completed)
+        let origin = try XCTUnwrap(first)
+        let step = SyncProbe.rate / fps
+        let expected = ticks * step
+        // Do not mistake AAC priming or tail padding for useful microphone content.
+        XCTAssertLessThanOrEqual(origin, 0, side.label)
+        XCTAssertGreaterThanOrEqual(origin + pcm.count, expected, side.label)
+        XCTAssertTrue(pcm.allSatisfy(\.isFinite), "\(side.label) · PCM inválido")
+        let over = pcm.reduce(0) { $0 + (abs($1) >= 1 ? 1 : 0) }
+        if let originalGain {
+            // A full-scale source sample must survive original mode without limiting.
+            XCTAssertEqual(origin, 0)
+            XCTAssertEqual(pcm.count, expected)
+            let changed = pcm.indices.first { pcm[$0] != originalGain * SyncProbe.sample($0) }
+            XCTAssertNil(changed, "\(side.label) · PCM original alterado")
+        } else {
+            XCTAssertEqual(over, 0, "\(side.label) · amostras no limite ou acima")
+        }
+        var offsets = [Int]()
+        for tick in 0..<ticks {
+            let center = tick * step + step / 2
+            let lag = try XCTUnwrap(SyncProbe.lag(in: pcm, at: center, firstSample: origin),
+                                    "\(side.label) · marcador ausente no tick \(tick)")
+            XCTAssertLessThanOrEqual(abs(lag), SyncProbe.tolerance, "\(side.label) · tick \(tick)")
+            offsets.append(lag)
+        }
+        let low = try XCTUnwrap(offsets.min()), high = try XCTUnwrap(offsets.max())
+        XCTAssertLessThanOrEqual(high - low, SyncProbe.tolerance, side.label)
+        let peak = pcm.reduce(Float.zero) { max($0, abs($1)) }
+        XCTAssertGreaterThan(peak, Float(1000) / 32768, side.label)
+        print("\(side.label) 48000 Hz mono · PCM \(pcm.count) · início \(origin) · cauda \(origin + pcm.count - expected) · desvio \(low)...\(high) · pico \(peak) · no limite ou acima \(over)")
+        return offsets
+    }
+
+    private func compareAudio(_ offsets: [[Int]], ticks: Int) throws {
+        XCTAssertEqual(offsets.count, 2)
+        let h = try XCTUnwrap(offsets.first), v = try XCTUnwrap(offsets.last)
+        XCTAssertEqual(h.count, ticks)
+        XCTAssertEqual(v.count, ticks)
+        let worst = zip(h, v).map { abs($0 - $1) }.max()
+        XCTAssertLessThanOrEqual(try XCTUnwrap(worst), SyncProbe.tolerance, "Desvio entre H e V")
     }
 
     private func finish(_ recorder: PairRecorder, queue: DispatchQueue) async -> Segment {
@@ -259,6 +438,36 @@ final class PairRecorderTests: XCTestCase {
 }
 
 extension PairRecorderTests {
+    func testPCMContinuityAfterTrimmingOneSampleOverlap() throws {
+        for second in [1600, 1599] {
+            let starts = [0, second, 3200]
+            let packets = try starts.map { try audioPacket(start: 4_800_000 + $0, sampleOffset: $0, marked: true) }
+            var input = SyncProbe.Coverage()
+            var output = SyncProbe.Coverage()
+            var pipeline = try AudioPipeline(format: MicrophoneFormat(packets[0]))
+            for packet in packets {
+                let relative = Int(CMSampleBufferGetPresentationTimeStamp(packet).value) - 4_800_000
+                input.add(start: relative, count: CMSampleBufferGetNumSamples(packet))
+                try pipeline.enqueue(packet)
+            }
+            let begin = CMTime(value: 4_800_000, timescale: 48_000)
+            let end = CMTime(value: 4_804_800, timescale: 48_000)
+            let drained = try pipeline.drain(from: begin, through: end, final: true, ready: { true }) { packet in
+                let time = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(packet), begin)
+                let offset = CMTimeConvertScale(time, timescale: 48_000, method: .roundTowardNegativeInfinity)
+                output.add(start: Int(offset.value), count: CMSampleBufferGetNumSamples(packet))
+            }
+            XCTAssertTrue(drained)
+            let delta = 1600 - second
+            XCTAssertEqual(input.overlaps, delta)
+            XCTAssertEqual(input.gaps, delta)
+            XCTAssertEqual(output.overlaps, 0)
+            XCTAssertEqual(output.gaps, delta)
+            XCTAssertEqual(output.frames, 4800 - delta)
+            XCTAssertEqual(pipeline.writtenUntil, end)
+        }
+    }
+
     func testOverlappingPacketSplitsAtPreviousExclusiveEnd() throws {
         let first = try audioPacket(pts: 100, index: 0)
         let second = try audioPacket(pts: 100 + 1552.0 / 48_000, index: 1)
@@ -350,6 +559,146 @@ extension PairRecorderTests {
         }
     }
 
+    /// One immutable source per tick. Reusing the same surface while Metal is
+    /// working would introduce a duplicate in the fixture itself.
+    private func markedSurface(_ width: Int, _ height: Int, tick: Int, pitch: Int) throws -> CVPixelBuffer {
+        let buffer = try surface(width, height)
+        try fill(buffer)
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+            throw RecordingError.camera("Sem acesso ao padrão de teste.")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+        let bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let code = SyncProbe.word(tick)
+        precondition(16 * pitch <= min(width, height) / 2)
+        for bit in (0..<16).reversed() {
+            let radius = (bit + 1) * pitch
+            let value: Int32 = code & (1 << bit) == 0 ? 16 : 235
+            for y in (height / 2 - radius)..<(height / 2 + radius) {
+                memset(base.advanced(by: y * bytes + width / 2 - radius), value, 2 * radius)
+            }
+        }
+        return buffer
+    }
+
+    #if os(macOS)
+    func testProResStartupBurstPreservesEveryPTSThroughImmediateStop() async throws {
+        try await checkProResBurst(.proRes4K)
+    }
+
+    func testVerticalHQPortraitBurst() async throws {
+        try await checkProResBurst(.portraitHQ)
+    }
+
+    func testDualLTLandscapeAndPortraitBurst() async throws {
+        try await checkProResBurst(.landscapeLT)
+        try await checkProResBurst(.portraitLT)
+    }
+
+    func testDualLTResumesWithMicrophonePacketsAcrossBothBoundaries() async throws {
+        for profile in [CaptureProfile.landscapeLT, .portraitLT] {
+            try await checkProResBurst(profile, resumeGaps: [1, 97, 900])
+        }
+    }
+
+    private func checkProResBurst(_ profile: CaptureProfile, resumeGaps: [Int] = []) async throws {
+        let renderer = try makeRenderer()
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = DispatchQueue(label: "appcam.tests.prores-burst")
+        let key = SegmentKey()
+        let sources = try (0..<5).map { try markedSurface(3840, 2160, tick: $0, pitch: 32) }
+        let packets = try (0..<5).map { try markerPacket($0) }
+        let rotation: SensorRotation = profile == .landscapeLT ? .down : .right
+        let recorder = try PairRecorder(key: key, directory: folder, profile: profile,
+            firstAudio: packets[0], renderer: renderer, queue: queue, live: true, useCompression: false)
+        queue.sync { recorder.observePressure(system: .elevated, camera: .normal) }
+        // The entire burst runs in one serial block. No Metal completion can
+        // reach the recorder until frames four and five have arrived.
+        try queue.sync {
+            for i in 0..<5 {
+                if i > 0 { try recorder.receiveAudio(packets[i]) }
+                let time = CMTime(value: Int64(3000 + i), timescale: 30)
+                let input = SensorFrame(pixel: sources[i], pts: time, rotation: rotation)
+                try recorder.receiveSensors(SensorPair(first: input, second: nil))
+            }
+            XCTAssertEqual(recorder.segment.rejectedPairs, 0)
+        }
+        let count = sources.count + resumeGaps.count
+        var skipped = 0
+        for (i, gap) in resumeGaps.enumerated() {
+            let tick = sources.count + i
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while queue.sync(execute: { recorder.segment.pairs < tick }) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(queue.sync { recorder.segment.pairs }, tick)
+            let paused = expectation(description: "LT pause \(i)")
+            queue.sync { recorder.pause { paused.fulfill() } }
+            await fulfillment(of: [paused], timeout: 4)
+            skipped += gap
+            let raw = 3000 + tick + skipped
+            let surface = try markedSurface(3840, 2160, tick: tick, pitch: 32)
+            let frame = SensorFrame(pixel: surface, pts: CMTime(value: Int64(raw), timescale: 30),
+                                    rotation: rotation)
+            // Only 1600 of these 3200 samples should survive the two cuts.
+            let lead = [1, 713, 1599][i % 3]
+            let straddling = try [-lead, 1600 - lead].map { delta in
+                try audioPacket(start: raw * 1600 + delta, sampleOffset: tick * 1600 + delta, marked: true)
+            }
+            try queue.sync {
+                recorder.resume()
+                for packet in straddling { try recorder.receiveAudio(packet) }
+                try recorder.receiveSensors(SensorPair(first: frame, second: nil))
+            }
+        }
+        let item = await finish(recorder, queue: queue)
+        XCTAssertEqual(item.lossCount, 0)
+        XCTAssertEqual(item.pauses ?? 0, resumeGaps.count)
+        XCTAssertEqual(item.pairs, count)
+        XCTAssertEqual(item.soundPackets, sources.count + resumeGaps.count * 2)
+        XCTAssertEqual(item.pressureHistory?.peakSystem, LoadLevel.elevated.rawValue)
+        XCTAssertEqual(item.pressureHistory?.peakCamera, 0)
+        XCTAssertTrue(item.issues.isEmpty, item.issues.description)
+        var offsets = [[Int]]()
+        for side in VideoSide.allCases {
+            let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
+            let video = try await asset.loadTracks(withMediaType: .video)
+            let audio = try await asset.loadTracks(withMediaType: .audio)
+            XCTAssertEqual(audio.count, 1)
+            let track = try XCTUnwrap(video.first)
+            let size = try await track.load(.naturalSize)
+            let expected = side.size(for: profile)
+            XCTAssertEqual(size, CGSize(width: expected.width, height: expected.height))
+            let formats = try await track.load(.formatDescriptions)
+            let codec = profile.dualLT ? kCMVideoCodecType_AppleProRes422LT : kCMVideoCodecType_AppleProRes422HQ
+            XCTAssertEqual(CMFormatDescriptionGetMediaSubType(try XCTUnwrap(formats.first)), codec)
+            if profile.dualLT { XCTAssertNil(item.scaledSide) }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var times = [Double]()
+            while let sample = output.copyNextSampleBuffer() {
+                if sample.numSamples > 0 { times.append(sample.presentationTimeStamp.seconds) }
+            }
+            XCTAssertEqual(reader.status, .completed)
+            XCTAssertEqual(times.count, count)
+            for (i, time) in times.enumerated() {
+                XCTAssertEqual(time, Double(i) / 30, accuracy: 1.0 / 60000)
+            }
+            let framing = try Framing(sensor: Size2(3840, 2160), rotation: rotation, profile: profile)
+            let decoded = try decodedTimes(asset: asset, track: track, side: side, plan: framing[side],
+                                           pitch: 32, fps: 30, stride: 1)
+            XCTAssertEqual(decoded.count, count)
+            offsets.append(try verifySound(asset: asset, track: XCTUnwrap(audio.first), side: side,
+                                           ticks: count, fps: 30, originalGain: resumeGaps.isEmpty ? nil : 1))
+        }
+        try compareAudio(offsets, ticks: count)
+    }
+    #endif
+
     func testNativeMetalPlanesForAllQuarterTurnsAndOutputShapes() async throws {
         let renderer = try makeRenderer()
         let planes = try XCTUnwrap(renderer.planes)
@@ -361,7 +710,9 @@ extension PairRecorderTests {
         ]
         for rotation in SensorRotation.allCases {
             let frame = SensorFrame(pixel: source, pts: .zero, rotation: rotation)
-            let targets = try [surface(192, 108), surface(108, 192)]
+            let exact = rotation.orientedSize(frame.size)
+            let targets = try [surface(192, 108), surface(108, 192),
+                               surface(Int(exact.width), Int(exact.height))]
             let done = expectation(description: "Duas superfícies Metal")
             try planes.submit(targets.map { (frame, $0) }, log: false) { ok in
                 XCTAssertTrue(ok)
@@ -389,16 +740,20 @@ extension PairRecorderTests {
         try await checkLiveWriter(compressed: true)
     }
 
-    func testPauseCompensatesBothTimestampsAndSharedAAC() async throws {
-        try await checkLiveWriter(compressed: false, pauseAt: 12)
+    func testPauseCompensatesBothTimestampsAndSharedPCM() async throws {
+        try await checkLiveWriter(compressed: false, pauses: [12: 300])
     }
 
     func testPauseAfterOddTickPreservesEncoderPhaseAndVoice() async throws {
-        try await checkLiveWriter(compressed: true, pauseAt: 13)
+        try await checkLiveWriter(compressed: true, pauses: [13: 300])
+    }
+
+    func testRepeatedPausesPreserveMixedCadenceAndAudio() async throws {
+        try await checkLiveWriter(compressed: false, pauses: [5: 60, 12: 1800, 17: 3, 21: 301])
     }
 
     func testStopWhilePausedUsesLastCommittedBoundary() async throws {
-        try await checkLiveWriter(compressed: false, pauseAt: 12, stopAtPause: true)
+        try await checkLiveWriter(compressed: false, pauses: [12: 300], stopAtPause: true)
     }
 
     func testShiftedVoicePCMPreservesSamplesClockAndInput() throws {
@@ -412,6 +767,77 @@ extension PairRecorderTests {
         XCTAssertEqual(CMSampleBufferGetDuration(output), CMSampleBufferGetDuration(signal))
         XCTAssertEqual(AudioMeter.decibels(signal), level)
         XCTAssertNotEqual(AudioMeter.decibels(output), level)
+    }
+
+    @MainActor
+    func testPreviewCoalescesDrawsWithoutHoldingStaleFrames() async throws {
+        let renderer = try makeRenderer()
+        let feed = PreviewFeed()
+        let frame = try renderer.compose(pattern(width: 384, height: 216), rotation: .up, profile: .hd30)
+        var draws = 0
+        let live = feed.observe { draws += 1 }
+        let removed = feed.observe { XCTFail("Detached monitor received a redraw") }
+        for _ in 0..<90 { feed.publish(frame) }
+        feed.remove(removed)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(draws, 1)
+        XCTAssertTrue(feed.snapshot()?.horizontal === frame.horizontal)
+        feed.publish(nil)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(draws, 2)
+        XCTAssertNil(feed.snapshot())
+        feed.remove(live)
+    }
+
+    func testPairPreviewKeepsContextOutsideRecordedCrop() throws {
+        let renderer = try makeRenderer()
+        let sensor = try surface(384, 216)
+        try fill(sensor)
+        let a = SensorFrame(pixel: sensor, pts: .zero, rotation: .right)
+        let pair = try renderer.preview(SensorPair(first: a, second: a), profile: .hd30)
+        let single = try renderer.preview(SensorPair(first: a, second: nil), profile: .hd30)
+        XCTAssertTrue(single.surroundings.isEmpty)
+        XCTAssertEqual(pair.horizontal.extent, CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        XCTAssertEqual(pair.vertical.extent, single.vertical.extent)
+        let outside = try XCTUnwrap(pair.surroundings[.horizontal])
+        XCTAssertGreaterThan(outside.extent.height, pair.horizontal.extent.height)
+        XCTAssertEqual(outside.extent.midY, pair.horizontal.extent.midY, accuracy: 0.001)
+        XCTAssertEqual(outside.extent.width, 1920, accuracy: 0.001)
+    }
+
+    func testHDLandscapeFromUprightSensorHasNoBlackColumns() async throws {
+        let renderer = try makeRenderer()
+        let planes = try XCTUnwrap(renderer.planes)
+        let sensor = try surface(1920, 1080)
+        try fill(sensor)
+        let out = try surface(1920, 1080)
+        var sample = SensorFrame(pixel: sensor, pts: .zero, rotation: .right)
+        var settings = FrameAdjustments()
+        settings.horizontal.zoom = 0.31640625
+        settings.fillOutputs()
+        sample.plan = try settings.horizontal.plan(source: sample.rotation.orientedSize(sample.size),
+                                                   output: Size2(1920, 1080))
+        let done = expectation(description: "Landscape fills the movie")
+        try planes.submit([(sample, out)], log: false) { ok in
+            XCTAssertTrue(ok)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        guard CVPixelBufferLockBaseAddress(out, .readOnly) == kCVReturnSuccess else {
+            return XCTFail("Could not read landscape plane")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(out, 0)).assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(out, 0)
+        for y in [0, 540, 1079] {
+            for x in [0, 1, 655, 656, 1263, 1264, 1918, 1919] {
+                XCTAssertGreaterThan(base[y * stride + x], 16)
+            }
+        }
     }
 
     func testMetalIndependentZoomAndBlackMatte() async throws {
@@ -443,7 +869,7 @@ extension PairRecorderTests {
         XCTAssertEqual(try value(v, 80, 110), 210)
     }
 
-    private func checkLiveWriter(compressed: Bool, pauseAt: Int? = nil, stopAtPause: Bool = false) async throws {
+    private func checkLiveWriter(compressed: Bool, pauses: [Int: Int] = [:], stopAtPause: Bool = false) async throws {
         let renderer = try makeRenderer()
         let folder = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -451,30 +877,33 @@ extension PairRecorderTests {
         let key = SegmentKey()
         let profile = CaptureProfile(.hd, 60, .hd, 30)
         let recorder = try PairRecorder(key: key, directory: folder, profile: profile,
-            firstAudio: audioPacket(pts: 100, index: 0), renderer: renderer, queue: queue, live: true, useCompression: compressed,
-            enhanceVoice: pauseAt != nil, onFailure: { error in XCTFail(error.localizedDescription) })
-        let source = try surface(1920, 1080)
-        try fill(source)
-        let ticks = stopAtPause ? 12 : 24
+            firstAudio: markerPacket(0, fps: 60), renderer: renderer, queue: queue, live: true, useCompression: compressed,
+            enhanceVoice: !pauses.isEmpty, onFailure: { error in XCTFail(error.localizedDescription) })
+        let ticks = stopAtPause ? try XCTUnwrap(pauses.keys.min()) : 24
+        var intervalStart = 0
         var offset = 0
         for index in 0..<24 {
-            if index == pauseAt {
+            if let gap = pauses[index] {
                 let ready = expectation(description: "Writers paused after paired commit")
                 queue.sync { recorder.pause { ready.fulfill() } }
                 await fulfillment(of: [ready], timeout: 4)
                 try queue.sync {
-                    try recorder.receiveAudio(audioPacket(pts: 102, index: index))
+                    try recorder.receiveAudio(markerPacket(index, fps: 60, pause: offset))
                     recorder.cameraDrop(discontinuity: true)
                 }
                 if stopAtPause { break }
                 queue.sync { recorder.resume() }
-                offset = 300
+                offset += gap
+                intervalStart = index
             }
             let pts = CMTime(value: Int64(6000 + index + offset), timescale: 60)
+            let source = try markedSurface(1920, 1080, tick: index, pitch: 16)
             let frame = SensorFrame(pixel: source, pts: pts, rotation: .right)
             try queue.sync {
-                let local = offset == 0 ? index : index - (pauseAt ?? 0)
-                if index > 0 && local % 2 == 0 { try recorder.receiveAudio(audioPacket(pts: pts.seconds, index: index / 2)) }
+                let local = index - intervalStart
+                if index > 0 && local % 2 == 0 {
+                    try recorder.receiveAudio(markerPacket(index, fps: 60, pause: offset))
+                }
                 try recorder.receiveSensors(SensorPair(first: frame, second: nil))
             }
             // Wait for the first uncompressed pair to reach both actual writers.
@@ -497,9 +926,13 @@ extension PairRecorderTests {
         }
         let segment = await finish(recorder, queue: queue)
         XCTAssertEqual(segment.written.count, 2)
-        XCTAssertEqual(segment.pauses ?? 0, pauseAt != nil && !stopAtPause ? 1 : 0)
+        XCTAssertEqual(segment.pauses ?? 0, stopAtPause ? 0 : pauses.count)
         XCTAssertEqual(segment.duration, Double(ticks) / 60, accuracy: 0.0001)
-        XCTAssertEqual(segment.soundPackets, ticks / 2 + (pauseAt == 13 ? 1 : 0))
+        // Each 1600-sample packet spans two ticks. A cut at an odd
+        // interval length trims the last packet before the next resume.
+        let bounds = [0] + pauses.keys.filter { $0 < ticks }.sorted() + [ticks]
+        let packets = zip(bounds, bounds.dropFirst()).reduce(0) { $0 + ($1.1 - $1.0 + 1) / 2 }
+        XCTAssertEqual(segment.soundPackets, packets)
         XCTAssertEqual(segment.horizontalFrames, ticks)
         XCTAssertEqual(segment.verticalFrames, ticks / 2)
         XCTAssertEqual(segment.encoding?.direct, compressed)
@@ -509,6 +942,7 @@ extension PairRecorderTests {
         }
         XCTAssertEqual(segment.lossCount, 0, "GPU \(segment.droppedByGPU ?? 0), encoder \(segment.droppedByEncoder ?? 0), \(String(describing: segment.encoding))")
         XCTAssertTrue(segment.issues.isEmpty, segment.issues.joined())
+        var offsets = [[Int]]()
         for side in VideoSide.allCases {
             let asset = AVURLAsset(url: folder.appendingPathComponent(key.videoName(side)))
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
@@ -533,7 +967,14 @@ extension PairRecorderTests {
             for (index, time) in pts.enumerated() {
                 XCTAssertEqual(time, Double(index) / Double(profile[side].fps), accuracy: 0.0001)
             }
+            let framing = try Framing(sensor: Size2(1920, 1080), rotation: .right, profile: profile)
+            let step = 60 / profile[side].fps
+            let decoded = try decodedTimes(asset: asset, track: video, side: side, plan: framing[side],
+                                           pitch: 16, fps: 60, stride: step)
+            XCTAssertEqual(decoded.count, ticks / step)
+            offsets.append(try verifySound(asset: asset, track: audio, side: side, ticks: ticks, fps: 60))
         }
+        try compareAudio(offsets, ticks: ticks)
     }
 
     func testCalibrationCompatibilityDoesNotEnableUnknownBuildsOrOldLT() {
@@ -766,6 +1207,9 @@ extension PairRecorderTests {
         XCTAssertEqual(select(CaptureProfile(.uhd, 30, .hd, 30, log: true), .strong), .standard)
         if #available(iOS 26, *) {
             available.append(.lowLatency)
+            XCTAssertEqual(select(.hd30, .calm), .lowLatency)
+            XCTAssertEqual(select(.hd30, .strong), .lowLatency)
+            XCTAssertEqual(select(.mixed30, .moving), .lowLatency)
             XCTAssertEqual(select(.mixedPro, .strong), .lowLatency)
             XCTAssertEqual(select(.hd30, .strong, multi: true), .lowLatency)
         }
@@ -791,6 +1235,58 @@ extension PairRecorderTests {
         XCTAssertEqual(MicrophoneChoice.classify(.headsetMic), .external)
         XCTAssertEqual(MicrophoneChoice.classify(.builtInMic), .builtIn)
         XCTAssertEqual(MicrophoneChoice.classify(.bluetoothHFP), .bluetooth)
+    }
+
+    @MainActor
+    func testHDRecordsCompareMeasuredFilesAndRejectStaleSuggestions() throws {
+        let plan = HDPlan(cameras: .pair, rate: .sixty)
+        let step = try XCTUnwrap(plan.steps.first)
+        let track = TrialTrack(width: 1920, height: 1080, frames: 3600, fps: 60, seconds: 60,
+            startDeltaMs: 0, endDeltaMs: 0, maxFrameGapMs: 16.67, timestampsIncrease: true,
+            codec: kCMVideoCodecType_H264, startMs: 0)
+        let portrait = TrialTrack(width: 1080, height: 1920, frames: 3600, fps: 60, seconds: 60,
+            startDeltaMs: 0, endDeltaMs: 0, maxFrameGapMs: 16.67, timestampsIncrease: true,
+            codec: kCMVideoCodecType_H264, startMs: 0)
+        var sample = TrialResult(profile: step.profile.label, status: "passed", primary: track, secondary: portrait)
+        sample.maxPairSkewMS = 0
+        sample.verifiedProfile = true
+        sample.matchedPCMPeak = 0.7
+        sample.pauseCount = 0
+        sample.timeGapsInAudio = 0
+        sample.encoding = EncoderMetrics()
+        sample.hardwareCost = 0.6
+        sample.pressureCost = 0.5
+        func row(_ power: Bool = false) -> HDRecord {
+            HDRecord(run: UUID(), step: step, measured: sample, cancelled: false, power: power)
+        }
+        let a = row()
+        let b = row()
+        XCTAssertTrue(b.confirmed(in: [a]))
+        XCTAssertFalse(row(true).confirmed(in: [a]))
+        XCTAssertEqual(HDRecord.recommendations([a, b], for: plan).first?.id, b.id)
+        sample.secondary?.codec = kCMVideoCodecType_HEVC
+        XCTAssertFalse(row().evidence.passed)
+        sample.secondary?.codec = kCMVideoCodecType_H264
+        sample.maxPairSkewMS = 30
+        let bad = row()
+        XCTAssertFalse(bad.evidence.passed)
+        XCTAssertTrue(HDRecord.recommendations([a, b, bad], for: plan).isEmpty)
+        XCTAssertFalse(row().confirmed(in: [a, b, bad]))
+    }
+
+    func testHDCalibrationKeepsExactRoutesAndProfiles() {
+        for layout in OutputLayout.allCases {
+            let plan = HDPlan(seconds: 3600, layout: layout, pause: true)
+            let steps = TrialStep.calibration(plan)
+            XCTAssertEqual(steps.map(\.profile), plan.steps.map(\.profile))
+            XCTAssertEqual(steps.map(\.route.id), ["main-single", "main-front", "main-single", "main-front"])
+            XCTAssertTrue(steps.allSatisfy { $0.pause && $0.seconds == 3600 && !$0.exerciseCrop })
+            for step in steps {
+                for side in VideoSide.allCases {
+                    XCTAssertEqual(MovieChannel.codec(step.profile, side: side), .h264)
+                }
+            }
+        }
     }
 
     func testOnDeviceTrialOnlyUsesRequestedProfilesAndRealDurations() {
@@ -825,6 +1321,109 @@ extension PairRecorderTests {
             XCTAssertEqual(value.average, 110.0 / 219.0, accuracy: 0.001)
             XCTAssertEqual(value.display.filter { $0 > 0 }.count, 1)
         }
+    }
+
+    func testSignalLossOnlyRestoresSDRInIdlePreview() {
+        XCTAssertEqual(CameraPhase.ready.signalLoss(hasTake: false, hasRecorder: false, draining: false), .restoreSDR)
+        XCTAssertEqual(CameraPhase.ready.signalLoss(hasTake: false, hasRecorder: true, draining: false), .ignore)
+        for phase in [CameraPhase.arming, .recording, .pausing, .paused, .resuming] {
+            XCTAssertEqual(phase.signalLoss(hasTake: true, hasRecorder: true, draining: false), .stopTake)
+            XCTAssertEqual(phase.signalLoss(hasTake: true, hasRecorder: true, draining: true), .ignore)
+        }
+        for phase in [CameraPhase.closing, .checking, .adapting, .configuring] {
+            XCTAssertEqual(phase.signalLoss(hasTake: true, hasRecorder: true, draining: false), .ignore)
+        }
+    }
+
+    @MainActor
+    func testProjectStoreOnlyPublishesDurableChanges() throws {
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let parent = folder.appendingPathComponent("index")
+        let file = parent.appendingPathComponent("Projects.json")
+        let store = ProjectStore(file: file)
+        let take = UUID()
+        store.begin(take: take)
+        XCTAssertNil(store.book.entry(take))
+        XCTAssertNotNil(store.warning)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        store.begin(take: take)
+        XCTAssertNil(store.warning)
+        XCTAssertNotNil(ProjectStore(file: file).book.entry(take))
+
+        let backup = parent.appendingPathComponent("old.json")
+        try FileManager.default.moveItem(at: file, to: backup)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        let locked = ProjectStore(file: file)
+        XCTAssertTrue(locked.readBlocked)
+        locked.change { _ in XCTFail("Editing a locked index") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file.path), [])
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: backup, to: file)
+        locked.retryRead()
+        XCTAssertFalse(locked.readBlocked)
+        XCTAssertNotNil(locked.book.entry(take))
+    }
+
+    @MainActor
+    func testProjectStorePreservesInvalidBytes() throws {
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("Projects.json")
+        let bytes = Data("invalid index".utf8)
+        try bytes.write(to: file)
+        let store = ProjectStore(file: file)
+        XCTAssertFalse(store.readBlocked)
+        XCTAssertNotNil(store.warning)
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        let backup = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("Projects-damaged-") })
+        store.begin(take: UUID())
+        XCTAssertEqual(try Data(contentsOf: backup), bytes)
+        XCTAssertNil(store.warning)
+    }
+
+    @MainActor
+    func testUnreadableReceiptCannotConfirmPhotosOrHideDeletionWarning() async throws {
+        let folder = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SegmentKey()
+        let receipt = SegmentFiles.receipt(key, in: folder)
+        try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: false)
+        for side in VideoSide.allCases {
+            try Data(side.id.utf8).write(to: folder.appendingPathComponent(key.videoName(side)))
+        }
+
+        let parts = try await SegmentStore.shared.load(in: folder)
+        let part = try XCTUnwrap(parts.first)
+        XCTAssertEqual(part.id, key)
+        XCTAssertTrue(part.playable.isEmpty)
+        XCTAssertFalse(part.inspected)
+        XCTAssertTrue(try XCTUnwrap(TakeDeletion(takes: [key.take], segments: parts)).needsWarning)
+        XCTAssertEqual(MediaLibrary.originalSaveMessage(for: key, in: parts),
+                       "Vídeos indisponíveis. Não foi possível confirmar a cópia em Fotos.")
+        XCTAssertTrue(try receipt.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
+        for side in VideoSide.allCases {
+            XCTAssertEqual(part.exported[side], .uncertain)
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(key.videoName(side))),
+                           Data(side.id.utf8))
+        }
+    }
+
+    @MainActor
+    func testOriginalSaveMessageUsesOnlyTheCurrentPart() {
+        var part = Segment(id: SegmentKey(), created: Date(), profile: .hd30)
+        part.playable = [.horizontal]
+        part.exported[.horizontal] = .saved
+        let partial = MediaLibrary.originalSaveMessage(for: part.id, in: [part])
+        XCTAssertTrue(partial.contains("1 de 2"))
+        part.playable.append(.vertical)
+        part.exported[.vertical] = .saved
+        let saved = MediaLibrary.originalSaveMessage(for: part.id, in: [part])
+        XCTAssertTrue(saved.contains("dois vídeos"))
+        XCTAssertNotEqual(saved, MediaLibrary.originalSaveMessage(for: part.id.next, in: [part]))
+        part.exported[.horizontal] = .pending
+        part.exported[.vertical] = .uncertain
+        XCTAssertNotEqual(saved, MediaLibrary.originalSaveMessage(for: part.id, in: [part]))
     }
 
     func testLibraryIsolatesCorruptLegacyIndexAndKeepsOrphan() async throws {

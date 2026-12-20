@@ -30,11 +30,19 @@ final class PairRecorder {
     private var finished = false
     private var waiting: [(Segment) -> Void] = []
     private(set) var segment: Segment
+
+    func observePressure(system: LoadLevel, camera: LoadLevel) {
+        guard !draining else { return }
+        var history = segment.pressureHistory ?? PressureHistory()
+        history.observe(system: system, camera: camera, elapsed: segment.duration)
+        segment.pressureHistory = history
+    }
     private(set) var draining = false
 
     init(key: SegmentKey, directory: URL, profile: CaptureProfile,
          firstAudio: CMSampleBuffer, renderer: ImageRenderer, queue: DispatchQueue,
-         live: Bool = false, cameraMode: String? = nil, timelapse: Int? = nil, useCompression: Bool? = nil,
+         live: Bool = false, cameraMode: String? = nil, cameraLabels: [VideoSide: String]? = nil,
+         timelapse: Int? = nil, useCompression: Bool? = nil,
          enhanceVoice: Bool = false, onFailure: ((Error) -> Void)? = nil) throws {
         self.onFailure = onFailure
         self.renderer = renderer
@@ -43,9 +51,11 @@ final class PairRecorder {
         firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(firstAudio)
         segment = Segment(id: key, created: Date(), profile: profile)
         segment.cameraMode = cameraMode
+        segment.cameraLabels = cameraLabels
         segment.timelapse = timelapse
         let format = try MicrophoneFormat(firstAudio)
-        voice = try enhanceVoice ? VoiceProcessor(format) : nil
+        // Original mode passes the same unprocessed PCM packet to both MOVs.
+        voice = enhanceVoice ? try VoiceProcessor(format) : nil
         var audio = AudioPipeline(format: format)
         try audio.enqueue(firstAudio)
         self.audio = audio
@@ -57,6 +67,17 @@ final class PairRecorder {
             let second = try MovieChannel(url: directory.appendingPathComponent(key.videoName(.vertical)),
                                           side: .vertical, profile: profile, microphone: format, planar: live,
                                           compressed: compressed)
+            // Prepare both files on the opening microphone packet. Their shared
+            // session time still comes from the first eligible video frame.
+            if live && profile.dualProRes {
+                do {
+                    try first.prepareWriting()
+                    try second.prepareWriting()
+                } catch {
+                    second.cancelIfEmpty()
+                    throw error
+                }
+            }
             channels = ChannelPair(horizontal: first, vertical: second)
             if let a = first.encoder, let b = second.encoder {
                 metrics.direct = true
@@ -73,7 +94,7 @@ final class PairRecorder {
 
     var hasVideo: Bool { segment.pairs > 0 }
     /// No frame is rendering on the GPU. Tests pace on this.
-    var gpuIdle: Bool { inFlight == 0 }
+    var gpuIdle: Bool { inFlight == 0 && startup.isEmpty }
     var hasAudio: Bool { audio.writtenUntil != nil }
 
     func cameraDrop(discontinuity: Bool) {
@@ -98,7 +119,7 @@ final class PairRecorder {
             resumeAudio.append(packet)
             return
         }
-        if (draining || pauseState == .pausing) && inFlight == 0 && encoded.isEmpty {
+        if (draining || pauseState == .pausing) && gpuIdle && encoded.isEmpty {
             guard let end, !audio.hasReached(end) else { return }
         }
         do {
@@ -123,13 +144,13 @@ final class PairRecorder {
     private func settlePause(until deadline: DispatchTime, didFlush: Bool, ready: @escaping () -> Void) {
         guard pauseState == .pausing, !draining, !closing, !liveFailed else { return }
         var flushed = didFlush
-        if inFlight == 0, !flushed {
+        if gpuIdle, !flushed {
             horizontal.encoder?.flush()
             vertical.encoder?.flush()
             flushed = true
         }
         do {
-            if inFlight == 0, encoded.isEmpty, let end, audio.hasReached(end), try writeAudio(final: true) {
+            if gpuIdle, encoded.isEmpty, let end, audio.hasReached(end), try writeAudio(final: true) {
                 guard let last = audio.writtenUntil,
                       abs(CMTimeSubtract(end, last).seconds) <= 1 / Double(profile.minimumFPS) else {
                     throw RecordingError.interruption("O áudio não alcançou o ponto de pausa.")
@@ -166,8 +187,8 @@ final class PairRecorder {
                   raw.epoch == firstAudioPTS.epoch, other.epoch == raw.epoch else {
                 throw RecordingError.interruption("Os relógios mudaram durante a pausa.")
             }
-            guard min(raw, other) >= first else { return nil }
-            let offset = CMTimeSubtract(raw, end)
+            guard let offset = window.resumeOffset(primary: raw, secondary: other, firstAudio: first,
+                                                   subtract: CMTimeSubtract) else { return nil }
             guard offset.isNumeric, offset >= timeOffset else {
                 throw RecordingError.interruption("O tempo da câmara recuou durante a pausa.")
             }
@@ -195,6 +216,10 @@ final class PairRecorder {
         let images: [(MovieChannel, CVPixelBuffer, CMTime)]
     }
 
+    private var startup = StartupBuffer<SensorPair>()
+    private var pumping = false
+    private var retryingPool = false
+    var startConsent: UpscaleConsent?
     private var submitted = 0
     private var completed = 0
     private var inFlight: Int { submitted - completed }
@@ -211,7 +236,7 @@ final class PairRecorder {
     func receiveSensors(_ input: SensorPair) throws {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !draining, !closing, !liveFailed else { return }
-        guard let planes = renderer.planes else { throw RecordingError.capacity("Metal indisponível.") }
+        guard renderer.planes != nil else { throw RecordingError.capacity("Metal indisponível.") }
         guard let pair = try resumedPair(input) else { return }
         let pts = pair.first.pts
         let otherPTS = pair[.vertical].pts
@@ -252,6 +277,17 @@ final class PairRecorder {
             metrics.pendingLimit += 1
             return try rejectBeforeAppend()
         }
+        if startup.protects(profile, tick: tick) {
+            pumpStartup()
+            guard !liveFailed else { return }
+            if startup.enqueue(pair, tick: tick) {
+                pumpStartup()
+                return
+            }
+            // Only sustained overload reaches this path. Count the rejected
+            // pair without displacing an older image or hiding the gap.
+            if inFlight < 3 { return try rejectBeforeAppend() }
+        }
         guard inFlight < 3 else {
             if waitingForRawWriter != nil {
                 if hasVideo { return try rejectBeforeAppend() }
@@ -263,6 +299,34 @@ final class PairRecorder {
             return
         }
 
+        _ = try submitPair(pair, tick: tick, retryPool: false)
+    }
+
+    private func pumpStartup() {
+        guard !pumping, !liveFailed, !closing, !finished else { return }
+        pumping = true
+        defer { pumping = false }
+        do {
+            while !liveFailed, let next = startup.next(inFlight: inFlight) {
+                if try submitPair(next.frame, tick: next.tick, retryPool: true) {
+                    if !liveFailed { startup.submitted() }
+                } else {
+                    if !retryingPool {
+                        retryingPool = true
+                        queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                            self?.retryingPool = false
+                            self?.pumpStartup()
+                        }
+                    }
+                    break
+                }
+            }
+        } catch { abortLive(error) }
+    }
+
+    private func submitPair(_ pair: SensorPair, tick: Int64, retryPool: Bool) throws -> Bool {
+        guard let planes = renderer.planes else { throw RecordingError.capacity("Metal indisponível.") }
+        let pts = pair.first.pts
         var images: [(MovieChannel, CVPixelBuffer, CMTime)] = []
         var work: [(SensorFrame, CVPixelBuffer)] = []
         for channel in [horizontal, vertical] {
@@ -272,6 +336,10 @@ final class PairRecorder {
             var source = pair[side]
             let target = side.size(for: profile)
             let plan = try pair.adjustments[side].plan(source: source.rotation.orientedSize(source.size), output: target)
+            // Check the actual first pair before submitting either output to Metal or a writer.
+            if submitted == 0, let startConsent, !startConsent.permits(plan, side: side, active: profile) {
+                throw RecordingError.camera("O enquadramento mudou. Confirma a ampliação 4K antes de gravar.")
+            }
             source.plan = plan
             source.denoise = pair.noiseStrength
             if plan.upscales {
@@ -294,9 +362,11 @@ final class PairRecorder {
                 images.append((channel, source.pixel, source.pts))
             } else {
                 guard let surface = try channel.reserveForLive() else {
+                    if retryPool { return false }
                     if side == .horizontal { metrics.bufferLimitH += 1 }
                     else { metrics.bufferLimitV += 1 }
-                    return try rejectBeforeAppend()
+                    try rejectBeforeAppend()
+                    return false
                 }
                 work.append((source, surface))
                 images.append((channel, surface, source.pts))
@@ -314,6 +384,7 @@ final class PairRecorder {
             }
             submitted += 1
         }
+        return true
     }
 
     private func complete(_ frame: ScheduledFrame, success: Bool) {
@@ -330,6 +401,7 @@ final class PairRecorder {
     private func deliverRendered() {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !closing, !finished else { return }
+        defer { if !startup.isEmpty { pumpStartup() } }
         while let (pending, ok) = completedFrames[completed] {
             if liveFailed {
                 completedFrames[completed] = nil
@@ -490,6 +562,7 @@ final class PairRecorder {
 
     private func abortLive(_ error: Error) {
         liveFailed = true
+        startup.cancel()
         encoded.removeAll()
         segment.note(error.localizedDescription)
         if !draining { onFailure?(error) }
@@ -604,7 +677,7 @@ final class PairRecorder {
     }
 
     private func awaitMetal(until deadline: DispatchTime) {
-        if inFlight > 0 && DispatchTime.now() < deadline {
+        if !gpuIdle && DispatchTime.now() < deadline {
             queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in awaitMetal(until: deadline) }
             return
         }
@@ -617,7 +690,8 @@ final class PairRecorder {
             queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in awaitMetal(until: deadline) }
             return
         }
-        if inFlight > 0 || !encoded.isEmpty {
+        if !gpuIdle || !encoded.isEmpty {
+            startup.cancel()
             liveFailed = true
             encoded.removeAll()
             segment.note("Não foi possível concluir os últimos fotogramas a tempo.")

@@ -8,6 +8,10 @@ final class VoiceProcessor {
     private let audioFormat: AVAudioFormat
     private var filter: VoiceFilter
 
+    private func conditioned(_ left: Float, _ right: Float) -> SIMD2<Float> {
+        VoiceFilter.protect(filter.process(left, right))
+    }
+
     init(_ format: MicrophoneFormat) throws {
         guard let description = CMAudioFormatDescriptionGetStreamBasicDescription(format.source),
               let pcm = AVAudioFormat(streamDescription: description),
@@ -36,14 +40,14 @@ final class VoiceProcessor {
         if let channels = pcm.floatChannelData {
             for i in 0..<count {
                 let j = i * stride
-                let sample = filter.process(channels[0][j], stereo ? channels[1][j] : 0)
+                let sample = conditioned(channels[0][j], stereo ? channels[1][j] : 0)
                 channels[0][j] = sample.x
                 if stereo { channels[1][j] = sample.y }
             }
         } else if let channels = pcm.int16ChannelData {
             for i in 0..<count {
                 let j = i * stride
-                let sample = filter.process(Float(channels[0][j]) / 32768,
+                let sample = conditioned(Float(channels[0][j]) / 32768,
                                             stereo ? Float(channels[1][j]) / 32768 : 0)
                 channels[0][j] = Int16(clamping: Int(sample.x * 32768))
                 if stereo { channels[1][j] = Int16(clamping: Int(sample.y * 32768)) }

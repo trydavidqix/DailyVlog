@@ -71,6 +71,12 @@ def verify(path):
         privacy = plistlib.loads(archive.read(root + "PrivacyInfo.xcprivacy"))
         require(privacy == plistlib.loads((resources / "PrivacyInfo.xcprivacy").read_bytes()),
                 "Privacy manifest changed")
+        required = {"UserDefaults": {"CA92.1"}, "DiskSpace": {"E174.1", "85F4.1"}}
+        for category, reasons in required.items():
+            require(any(entry.get("NSPrivacyAccessedAPIType") == "NSPrivacyAccessedAPICategory" + category
+                        and reasons.issubset(entry.get("NSPrivacyAccessedAPITypeReasons", []))
+                        for entry in privacy.get("NSPrivacyAccessedAPITypes", [])),
+                    "Missing privacy declaration for " + category)
     print("Validated unsigned", info.get("CFBundleDisplayName", info["CFBundleExecutable"]),
           "for iPhone arm64", info["CFBundleShortVersionString"], "build", info["CFBundleVersion"],
           "minimum iOS", info["MinimumOSVersion"], "SHA-256", hashlib.sha256(path.read_bytes()).hexdigest())

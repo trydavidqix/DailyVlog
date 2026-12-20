@@ -171,8 +171,17 @@ final class RealtimeEncoder {
         self.plan = plan
         forceInterval = plan.lowLatency ? mode.fps * 2 : 0
         let writerCodec = MovieChannel.codec(profile, side: side)
-        let codec = calibrated ? plan.codec(side) : (writerCodec == .proRes422HQ ? kCMVideoCodecType_AppleProRes422HQ :
-            (writerCodec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264))
+        let codec: CMVideoCodecType
+        if calibrated {
+            codec = plan.codec(side)
+        } else {
+            switch writerCodec {
+            case .proRes422HQ: codec = kCMVideoCodecType_AppleProRes422HQ
+            case .proRes422LT: codec = kCMVideoCodecType_AppleProRes422LT
+            case .hevc: codec = kCMVideoCodecType_HEVC
+            default: codec = kCMVideoCodecType_H264
+            }
+        }
         let isLT = codec == kCMVideoCodecType_AppleProRes422LT || codec == kCMVideoCodecType_AppleProRes422Proxy
         let isProRes = isLT || codec == kCMVideoCodecType_AppleProRes422HQ
         pixelType = isLT && plan == .hevcLT422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :

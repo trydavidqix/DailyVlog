@@ -1,0 +1,1117 @@
+{
+  "date": "2026-12-18",
+  "environment": "Windows, FFmpeg 9.1 prores_ks LT / libx264, AAC mono 96000 bit/s, synthetic offline",
+  "sample_rate": 48000,
+  "lag_unit": "PCM samples (+late)",
+  "control_pairs": [
+    {
+      "seconds": 2,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "avc1",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 120,
+        "missing": [],
+        "repeats": 0,
+        "fps": 60,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "avc1",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 120,
+        "missing": [],
+        "repeats": 0,
+        "fps": 60,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "repeat",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [
+          4
+        ],
+        "repeats": 1,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": [
+          "identity",
+          "missing",
+          "repeat"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "late",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          156,
+          156
+        ],
+        "peak": 0.35684,
+        "faults": [
+          "sync"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "early",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          -156,
+          -156
+        ],
+        "peak": 0.34395,
+        "faults": [
+          "sync"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "lost-start",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 58,
+        "missing": [
+          0,
+          1
+        ],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": [
+          "identity",
+          "missing"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "lost-last",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 59,
+        "missing": [
+          59
+        ],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": [
+          "missing"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "gap",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 59,
+        "missing": [
+          30
+        ],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": [
+          "missing",
+          "video-pts"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "repeat-initial",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [
+          1,
+          2
+        ],
+        "repeats": 2,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": [
+          "identity",
+          "missing",
+          "repeat"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "drift",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          156
+        ],
+        "peak": 0.34722,
+        "faults": [
+          "drift",
+          "sync"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "silent",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 60,
+        "lag": [],
+        "peak": 0,
+        "faults": [
+          "weak"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "clip",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 1.77723,
+        "faults": [
+          "clip"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "avc1",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 120,
+        "missing": [],
+        "repeats": 0,
+        "fps": 60,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "avc1",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 65,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 66,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 65,
+      "mutation": "truncated",
+      "side": "H",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          -150,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": [
+          "drift",
+          "sync"
+        ]
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 66,
+      "mutation": "truncated",
+      "side": "V",
+      "H": {
+        "codec": "apcs",
+        "size": [
+          320,
+          180
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          180,
+          320
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          -156,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": [
+          "drift",
+          "sync"
+        ]
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          3840,
+          2160
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          1080,
+          1920
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 2,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          1920,
+          1080
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          2160,
+          3840
+        ],
+        "frames": 60,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 96000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.34129,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 65,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          3840,
+          2160
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          1080,
+          1920
+        ],
+        "frames": 1950,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3120000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      }
+    },
+    {
+      "seconds": 66,
+      "mutation": "clean",
+      "side": null,
+      "H": {
+        "codec": "apcs",
+        "size": [
+          1920,
+          1080
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      },
+      "V": {
+        "codec": "apcs",
+        "size": [
+          2160,
+          3840
+        ],
+        "frames": 1980,
+        "missing": [],
+        "repeats": 0,
+        "fps": 30,
+        "pcm": 3168000,
+        "tail": 0,
+        "weak": 0,
+        "lag": [
+          0,
+          0
+        ],
+        "peak": 0.36947,
+        "faults": []
+      }
+    }
+  ],
+  "voice_filter": [
+    {
+      "voice": "off",
+      "gain": 1,
+      "pre_aac_peak": 0.25,
+      "peak": 0.36946654,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "off",
+      "gain": 2,
+      "pre_aac_peak": 0.5,
+      "peak": 0.72372615,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "off",
+      "gain": 3,
+      "pre_aac_peak": 0.6111111,
+      "peak": 0.9634647,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "off",
+      "gain": 4,
+      "pre_aac_peak": 0.64285713,
+      "peak": 1.107437,
+      "over": 58,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "off",
+      "gain": 6,
+      "pre_aac_peak": 0.6666666,
+      "peak": 1.1920159,
+      "over": 891,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "on",
+      "gain": 1,
+      "pre_aac_peak": 0.46091214,
+      "peak": 0.5756799,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "on",
+      "gain": 2,
+      "pre_aac_peak": 0.5240145,
+      "peak": 0.59278464,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "on",
+      "gain": 3,
+      "pre_aac_peak": 0.6162513,
+      "peak": 0.77078384,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "on",
+      "gain": 4,
+      "pre_aac_peak": 0.6402985,
+      "peak": 0.8330834,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    },
+    {
+      "voice": "on",
+      "gain": 6,
+      "pre_aac_peak": 0.6402985,
+      "peak": 0.86893094,
+      "over": 0,
+      "lag": [
+        0,
+        0
+      ],
+      "pcm": 3168000
+    }
+  ]
+}

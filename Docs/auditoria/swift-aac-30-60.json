@@ -1,0 +1,60 @@
+{
+  "meter": "Core/AudioHeadroom.swift, Swift 6.1.3, Linux",
+  "encoder": "FFmpeg 9.1 AAC mono 160 kb/s 48 kHz",
+  "checks": [
+    {
+      "seconds": 1800,
+      "scans": [
+        {
+          "frames": 86400000,
+          "peak": 1.2978271,
+          "peakDB": 2.264336933503688,
+          "accepted": false,
+          "gainDB": -3.464336933503688
+        },
+        {
+          "peak": 0.9693844,
+          "gainDB": -4.594257214271373,
+          "accepted": false,
+          "frames": 86400000,
+          "peakDB": -0.27007971923231555
+        },
+        {
+          "peakDB": -1.4409755307724483,
+          "peak": 0.84713227,
+          "gainDB": -4.594257214271373,
+          "accepted": true,
+          "frames": 86400000
+        }
+      ],
+      "ffmpeg_peak4_db": -1.150809
+    },
+    {
+      "seconds": 3600,
+      "scans": [
+        {
+          "frames": 172800000,
+          "peak": 1.2978271,
+          "peakDB": 2.264336933503688,
+          "accepted": false,
+          "gainDB": -3.464336933503688
+        },
+        {
+          "frames": 172800000,
+          "peak": 0.9796545,
+          "gainDB": -4.6857956079173615,
+          "accepted": false,
+          "peakDB": -0.1785413255863264
+        },
+        {
+          "peakDB": -1.4702950658665177,
+          "accepted": true,
+          "frames": 172800000,
+          "gainDB": -4.6857956079173615,
+          "peak": 0.84427756
+        }
+      ],
+      "ffmpeg_peak4_db": -1.261309
+    }
+  ]
+}

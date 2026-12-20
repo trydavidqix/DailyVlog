@@ -10,9 +10,15 @@ struct TakeSequence {
     private(set) var previousLosses = 0
     var orientation: SensorRotation
     var secondaryOrientation: SensorRotation?
+    var upscaleConsent: UpscaleConsent?
 
-    mutating func requestLower(_ mode: CaptureProfile, current: CaptureProfile) {
+    mutating func requestLower(_ mode: CaptureProfile, current: CaptureProfile, hasVideo: Bool) {
         guard mode < current, mode.fits(under: current), !stopRequested else { return }
+        // A failed ProRes start is not a running take that can be continued in HD.
+        if current.quality.proRes && key.number == 1 && !hasVideo {
+            stop()
+            return
+        }
         pending = min(pending ?? mode, mode)
     }
 
@@ -43,6 +49,14 @@ struct PairWindow<Time: Comparable> {
     private(set) var last: Time?
     private(set) var end: Time?
     private(set) var epoch: Int64?
+
+    /// Both views need microphone coverage. Measure the entire offset from
+    /// the last committed output boundary, including every previous pause.
+    func resumeOffset(primary: Time, secondary: Time, firstAudio: Time,
+                      subtract: (Time, Time) -> Time) -> Time? {
+        guard let end, min(primary, secondary) >= firstAudio else { return nil }
+        return subtract(primary, end)
+    }
 
     func admission(pts: Time, finish: Time, epoch: Int64) -> Admission {
         if let current = self.epoch, current != epoch { return .discontinuity }

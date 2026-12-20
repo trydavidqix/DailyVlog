@@ -3,24 +3,53 @@ import UIKit
 
 enum Palette {
     static let base = Color.black
-    static let panel = Color(red: 0.085, green: 0.102, blue: 0.119)
-    static let mint = Color(red: 0.40, green: 0.95, blue: 0.81)
-    static let gold = Color(red: 1, green: 0.84, blue: 0.08)
-    static let recording = Color(red: 1, green: 0.28, blue: 0.29)
+    static let panel = Color(red: 0.035, green: 0.14, blue: 0.15)
+    static let blue = Color(red: 0.54, green: 0.96, blue: 0.82)
+    static let lilac = Color(red: 0.62, green: 0.89, blue: 0.96)
+    static let recording = Color(red: 1, green: 0.19, blue: 0.10)
     static let secondary = Color(white: 0.73)
+}
+
+/// One lightweight surface per control. Heat and accessibility take precedence.
+private struct CameraGlass: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    let lowPower: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if opaque || lowPower {
+            content.background(Palette.panel, in: Capsule())
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                fallback(content)
+            }
+            #else
+            fallback(content)
+            #endif
+        }
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        content.background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(LinearGradient(colors: [.white.opacity(0.65), .white.opacity(0.12),
+                    .white.opacity(0.36)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.9)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.2), radius: 5, y: 2)
+    }
 }
 
 struct CameraMark: View {
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4).stroke(Palette.gold, lineWidth: 2)
-                .frame(width: 28, height: 16)
-            RoundedRectangle(cornerRadius: 4).stroke(Palette.mint, lineWidth: 2)
-                .frame(width: 16, height: 28)
-            Circle().fill(.white).frame(width: 5, height: 5)
-        }
-        .frame(width: 32, height: 32)
-        .accessibilityHidden(true)
+        Image("DailyVlogMark")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 
@@ -34,9 +63,11 @@ extension TimeInterval {
 @MainActor
 struct CameraScreen: View {
     @StateObject private var model = CameraModel()
+    @State private var confirmUpscale: UpscaleConsent?
     @ObservedObject private var projects = ProjectStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tuning = false
     @State private var qualityOpen = false
     private var state: CameraState { model.state }
@@ -44,31 +75,75 @@ struct CameraScreen: View {
     var body: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width > proxy.size.height
-            VStack(spacing: wide ? 4 : 7) {
-                header
-                if state.phase == .failed { unavailable }
-                else if wide {
-                    HStack(spacing: 14) {
-                        VStack(spacing: 3) {
-                            liveStage(wide: true)
-                            toolStrip
+            let menuOnDivider = !wide && !floating && state.route.isMulti && !state.phase.isBusy
+            if state.phase == .failed {
+                unavailable
+            } else {
+                ZStack {
+                    liveStage(topInset: proxy.safeAreaInsets.top)
+                        .ignoresSafeArea()
+                    LinearGradient(colors: [.black.opacity(0.34), .clear, .clear, .black.opacity(0.47)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .ignoresSafeArea().allowsHitTesting(false)
+                    VStack(spacing: 8) {
+                        header(wideControls: wide)
+                        warnings
+                        Spacer(minLength: 0)
+                        if wide {
+                            HStack {
+                                controls(showMenu: true)
+                                Spacer()
+                            }
+                        } else {
+                            controls(showMenu: !menuOnDivider)
+                            dock(vertical: false)
                         }
-                        dock(vertical: true)
                     }
-                } else {
-                    liveStage(wide: false)
-                    toolStrip
-                    dock(vertical: false)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    if menuOnDivider {
+                        lensControls.offset(y: (proxy.safeAreaInsets.bottom - proxy.safeAreaInsets.top) / 2)
+                    }
+                    if wide {
+                        HStack {
+                            Spacer()
+                            dock(vertical: true).frame(maxHeight: 264)
+                        }.padding(.trailing, 10)
+                    }
                 }
             }
-            .padding(.horizontal, wide ? 10 : 16)
-            .padding(.vertical, 8)
         }
         .background(Palette.base.ignoresSafeArea())
+        .onChange(of: state.route) { _, _ in model.swapInset = false }
         .foregroundStyle(.white)
         .buttonStyle(.plain)
+        .confirmationDialog("Ampliar para 4K?",
+                            isPresented: Binding(get: { confirmUpscale != nil }, set: { if !$0 { confirmUpscale = nil } }),
+                            titleVisibility: .visible, presenting: confirmUpscale) { consent in
+            let aligned = CaptureProfile.alignedProRes(state.conditions.rotation, quality: state.profile.quality)
+            if state.profile.dualProRes && state.profile != aligned && state.capabilities.profiles.contains(aligned) {
+                Button(aligned.vertical.resolution == .uhd ? "Usar 4K vertical" : "Usar 4K horizontal") {
+                    model.engine?.select(profile: aligned)
+                }
+            }
+            let hd = CaptureProfile.hd30.withLayout(state.profile.layout)
+            if state.capabilities.profiles.contains(hd) {
+                Button("Usar 1080p30") { model.engine?.select(profile: hd) }
+            }
+            Button("Gravar com ampliação") {
+                if state.phase == .ready && state.kind == .video { model.toggleRecording(consent: consent) }
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: { consent in
+            let names = VideoSide.allCases.filter { consent.sides.contains($0) }
+                .map { state.route.outputName($0, profile: consent.profile) }.joined(separator: " e ")
+            Text("\(names) em 4K com ampliação. A imagem pode perder nitidez.")
+        }
         .sheet(isPresented: $tuning) { CameraAdjustments(model: model, close: { tuning = false }) }
-        .sheet(isPresented: $qualityOpen) { OutputSettings(model: model) }
+        .sheet(isPresented: $qualityOpen, onDismiss: model.outputsDismissed) { OutputSettings(model: model) }
+        .fullScreenCover(isPresented: $model.calibrationOpen, onDismiss: model.libraryDismissed) {
+            CalibrationScreen().preferredColorScheme(.dark)
+        }
         .onAppear { if scenePhase == .active { model.resume() } }
         .onChange(of: tuning || qualityOpen) { _, open in model.otherSheetOpen = open }
         .onChange(of: scenePhase) { _, phase in
@@ -84,6 +159,7 @@ struct CameraScreen: View {
 
     /// "Projeto / Sessão · Take 004" while recording, otherwise the next take.
     private var takeTitle: String {
+        if projects.warning != nil { return "Verifica os projetos" }
         let book = projects.book
         if let take = state.take, let entry = book.entry(take) {
             return "\(book.activeTitle) · \(ProjectBook.takeLabel(entry.number))"
@@ -92,37 +168,107 @@ struct CameraScreen: View {
         return "\(book.activeTitle) · \(ProjectBook.takeLabel(next))"
     }
 
-    private var header: some View {
-        HStack(spacing: 4) {
-            Button { tuning = true } label: {
-                Image(systemName: "gearshape.fill").font(.title3).frame(width: 44, height: 44)
-            }.disabled(!state.phase.takesInput).accessibilityLabel("Definições")
-            Spacer(minLength: 2)
-            Button { qualityOpen = true } label: {
-                VStack(spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text("Daily Vlog").font(.system(.headline, design: .rounded, weight: .bold))
-                        if state.phase == .ready {
-                            Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(Palette.gold)
-                        }
+    private var motion: Animation? {
+        reduceMotion || state.conditions.load >= .serious ? nil : .snappy(duration: 0.26)
+    }
+
+    private var glass: CameraGlass { CameraGlass(lowPower: state.conditions.load >= .serious) }
+    private var floating: Bool { model.inset }
+
+    private func glassIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 18, weight: .semibold))
+            .frame(width: 44, height: 44).contentShape(Circle()).modifier(glass)
+    }
+
+    private var formatTitle: String {
+        if state.profileBlocked { return "Rever ProRes" }
+        if let speed = state.timelapse { return "\(speed)×" }
+        if state.kind == .photo { return "Foto" }
+        let p = state.profile
+        let rates = p.fps == p.minimumFPS ? "\(p.fps)" : "\(p.horizontal.fps)/\(p.vertical.fps)"
+        let size = p.isUHD ? (p.vertical.resolution == p.horizontal.resolution ? "4K" : "4K+HD") : "HD"
+        let signal = p.log ? " Log" : (p.hdr ? " HDR" : (p.quality.proRes ? (p.quality == .proResLT ? " LT" : " HQ") : ""))
+        return "\(size)  \(rates)\(signal)"
+    }
+
+    private func header(wideControls: Bool) -> some View {
+        HStack(spacing: 9) {
+            if state.capabilities.torch {
+                Button { model.engine?.adjust(torch: !state.controls.torch) } label: {
+                    glassIcon(state.controls.torch ? "bolt.fill" : "bolt.slash.fill")
+                        .foregroundStyle(state.controls.torch ? Palette.blue : .white)
+                }.disabled(!state.phase.takesInput).accessibilityLabel("Lanterna")
+            }
+            if state.phase.isBusy {
+                HStack(spacing: 6) {
+                    if state.phase == .paused { Image(systemName: "pause.fill") }
+                    else { Circle().fill(Palette.recording).frame(width: 8, height: 8) }
+                    Text(state.phase.canStop ? state.elapsed.clockText : state.phase.caption)
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                    if state.part > 1 { Text("· \(state.part)") }
+                }.padding(.horizontal, 12).frame(height: 40).modifier(glass)
+            }
+            Spacer(minLength: 0)
+            if !state.phase.isBusy {
+                Button { qualityOpen = true } label: {
+                    Text(formatTitle).font(.subheadline.bold()).monospacedDigit()
+                        .padding(.horizontal, 14).frame(height: 44).modifier(glass)
+                }.disabled(state.phase != .ready).accessibilityIdentifier("outputs")
+                    .accessibilityLabel("Saídas e calibração. \(state.profile.label). \(takeTitle)")
+            }
+            Button {
+                withAnimation(motion) { model.cycleLayout() }
+            } label: {
+                glassIcon(floating ? "rectangle.split.1x2" : "rectangle.inset.topright.filled")
+            }
+            .accessibilityIdentifier("previewLayout")
+            .accessibilityLabel(floating ? "Usar tela dividida" :
+                (state.route.frontAndBack ? "Usar câmera flutuante" : "Sobrepor enquadramentos"))
+            Button { tuning = true } label: { glassIcon("slider.horizontal.3") }
+                .disabled(!state.phase.takesInput).accessibilityLabel("Ajustes, foto e orientações")
+        }
+        .padding(.trailing, wideControls ? 76 : 0)
+        .lineLimit(1).minimumScaleFactor(0.64)
+    }
+
+    private func mode(_ title: String, paired: Bool) -> some View {
+        let active = state.route.isMulti == paired
+        return Button {
+            guard !active else { return }
+            if paired, let route = frontBackRoute { model.engine?.select(route: route) }
+            else { model.engine?.select(route: .rear) }
+        } label: {
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                .foregroundStyle(active ? Color.black : Color.white)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(active ? Palette.blue : .clear, in: Capsule()).contentShape(Capsule())
+        }
+        .disabled(state.phase != .ready || (paired && frontBackRoute == nil && !active))
+        .accessibilityIdentifier(paired ? "frontAndBack" : "singleCamera")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func controls(showMenu: Bool) -> some View {
+        VStack(spacing: 8) {
+            if !state.phase.isBusy {
+                if showMenu { lensControls }
+                if state.kind == .video {
+                    HStack(spacing: 0) {
+                        mode("Duplo", paired: false)
+                        mode(state.route.isMulti && !state.route.frontAndBack ? "Duas lentes" : "Frente + atrás",
+                             paired: true)
                     }
-                    Text(state.profile.label).font(.system(size: 11, weight: .medium, design: .rounded))
-                        .monospacedDigit().foregroundStyle(Palette.secondary)
-                    Text(takeTitle).font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(state.take == nil ? Palette.secondary : Palette.recording)
-                    if let speed = state.timelapse {
-                        Text("TIMELAPSE ATIVO · \(speed)x").font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundStyle(Palette.gold)
-                    }
-                }.frame(minHeight: 44)
-            }.disabled(state.phase != .ready)
-                .accessibilityLabel("Configurar as saídas. \(state.profile.label). \(takeTitle)")
-            Spacer(minLength: 2)
-            Button { model.openLibrary() } label: {
-                Image(systemName: "folder").font(.title3).frame(width: 44, height: 44)
-            }.disabled(state.phase.isBusy || state.phase == .configuring)
-                .accessibilityIdentifier("library").accessibilityLabel("Biblioteca")
-        }.lineLimit(1).minimumScaleFactor(0.66)
+                    .padding(4).frame(maxWidth: 294).modifier(glass)
+                    .animation(motion, value: state.route)
+                } else {
+                    Button("Voltar ao vídeo") { model.engine?.select(kind: .video) }
+                        .font(.subheadline.bold()).padding(.horizontal, 16).frame(height: 44).modifier(glass)
+                        .disabled(state.phase != .ready)
+                }
+            } else if state.phase.canStop && state.timelapse == nil {
+                Meter(state: state).frame(width: 104, height: 24).padding(.horizontal, 10).modifier(glass)
+            }
+        }
     }
 
     private func lensTitle(_ lens: Lens) -> String {
@@ -130,111 +276,105 @@ struct CameraScreen: View {
         return "\(lens.name) · \(state.capabilities.lensNames[lens] ?? lens.name)"
     }
 
+    private var frontBackRoute: CameraRoute? {
+        let routes = state.capabilities.routes
+        if state.route.primary == .ultra,
+           let wide = routes.first(where: { $0.primary == .ultra && $0.secondary == .front }) { return wide }
+        return routes.first { $0.primary == .main && $0.secondary == .front }
+            ?? routes.first { $0.frontAndBack && $0.primary != .front }
+    }
+
+    private var lensControls: some View {
+        HStack(spacing: 8) {
+            if state.route.frontAndBack {
+                let lenses = [Lens.ultra, .main].filter {
+                    state.capabilities.routes.contains(state.route.replacingRear(with: $0))
+                }
+                HStack(spacing: 0) {
+                    ForEach(lenses) { lens in
+                        let selected = state.route == state.route.replacingRear(with: lens)
+                        Button { model.selectRearLens(lens) } label: {
+                            Text(lens == .ultra ? "0,5×" : "1×")
+                                .font(.subheadline.bold()).monospacedDigit()
+                                .foregroundStyle(selected ? Color.black : Color.white)
+                                .frame(width: 50, height: 44)
+                                .background(selected ? Palette.blue : Color.clear, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .disabled(state.phase != .ready)
+                        .accessibilityLabel(lens == .ultra ? "Traseira 0,5×" : "Traseira 1×")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(2).modifier(glass)
+            }
+            cameraMenu
+        }
+    }
+
     private var cameraMenu: some View {
         Menu {
-            Section("Uma câmara · dois enquadramentos") {
+            Section("Captura") {
+                Button(state.kind == .video ? "Foto dupla" : "Gravar vídeo") {
+                    model.engine?.select(kind: state.kind == .video ? .photo : .video)
+                }
+                if state.route == .rear && state.capabilities.zoom.contains(2) {
+                    Button(state.capabilities.native2x ? "2× · sensor" : "2× · digital") {
+                        model.engine?.adjust(zoom: 2)
+                    }
+                }
+            }
+            Section("Uma câmera") {
                 ForEach(state.capabilities.routes.filter { !$0.isMulti }) { route in
-                    routeButton(route, label: lensTitle(route.primary))
+                    Button(lensTitle(route.primary)) {
+                        if state.route == route { model.engine?.adjust(zoom: 1) }
+                        else { model.engine?.select(route: route) }
+                    }
                 }
             }
             let pairs = state.capabilities.routes.filter { $0.isMulti }
             if !pairs.isEmpty {
-                Section("Duas câmaras · H + V") {
+                Section("Duas câmeras") {
                     ForEach(pairs) { route in
-                        if let other = route.secondary {
-                            routeButton(route, label: "\(lensTitle(route.primary)) + \(lensTitle(other))")
+                        Button(route.label) { model.engine?.select(route: route) }
+                    }
+                }
+            }
+            if state.kind == .video && state.route.isMulti {
+                Section("Orientação de cada arquivo") {
+                    ForEach(VideoSide.allCases) { channel in
+                        let p = state.profile
+                        let next: VideoSide = p.layout[channel] == .horizontal ? .vertical : .horizontal
+                        Button("\(state.route.cameraName(channel)) → \(next.ratio)") {
+                            model.engine?.select(profile: p.withLayout(p.layout.changing(channel, to: next)))
                         }
                     }
                 }
             }
         } label: {
-            Image(systemName: state.route.isMulti ? "camera.on.rectangle.fill" : "camera.rotate")
-                .font(.title3).frame(width: 40, height: 44).foregroundStyle(Palette.mint)
+            Text(lensDisplay).font(.subheadline.weight(.semibold)).monospacedDigit()
+                .padding(.horizontal, 12).frame(minWidth: 44, minHeight: 44).modifier(glass)
         }
-        .disabled(state.phase != .ready || state.capabilities.routes.count < 2)
-        .accessibilityLabel("Selecionar câmara ou par de câmaras")
+        .disabled(state.phase != .ready)
+        .accessibilityLabel("Lentes, orientação e foto. \(lensDisplay)")
     }
 
-    private func routeButton(_ route: CameraRoute, label: String) -> some View {
-        Button { model.engine?.select(route: route) } label: {
-            if state.route == route { Label(label, systemImage: "checkmark") }
-            else { Text(label) }
+    private var lensDisplay: String {
+        if state.route.isMulti {
+            let layout = state.profile.layout
+            return "\(layout[.horizontal].ratio)  /  \(layout[.vertical].ratio)"
         }
-    }
-
-    private var toolStrip: some View {
-        HStack(spacing: 3) {
-            Button { model.grid.toggle() } label: {
-                Image(systemName: "grid").foregroundStyle(model.grid ? Palette.gold : Color.white)
-                    .frame(width: 39, height: 42)
-            }.accessibilityLabel("Grelha de terços")
-            Button { model.engine?.assist(follow: !state.followEnabled) } label: {
-                Image(systemName: "person.crop.rectangle")
-                    .foregroundStyle(state.followEnabled ? Palette.gold : Color.white)
-                    .frame(width: 39, height: 42)
-            }.disabled(!state.phase.takesInput || state.conditions.load >= .serious)
-                .accessibilityLabel(state.followEnabled ? "Parar seguimento" : "Selecionar uma pessoa")
-            if state.capabilities.torch {
-                Button { model.engine?.adjust(torch: !state.controls.torch) } label: {
-                    Image(systemName: state.controls.torch ? "flashlight.on.fill" : "flashlight.off.fill")
-                        .foregroundStyle(state.controls.torch ? Palette.gold : Color.white)
-                        .frame(width: 39, height: 42)
-                }.disabled(!state.phase.takesInput)
-                    .accessibilityLabel("Lanterna")
-                    .accessibilityValue(state.controls.torch ? "Ligada" : "Desligada")
-            }
-            Button { model.cycleLayout() } label: {
-                Image(systemName: model.inset ? "rectangle.inset.bottomright.filled" : "rectangle.split.1x2")
-                    .foregroundStyle(model.inset ? Palette.gold : Color.white)
-                    .frame(width: 39, height: 42)
-            }.accessibilityLabel("Trocar a disposição dos visores")
-            Spacer(minLength: 0)
-            if !state.route.isMulti && state.route.primary != .front {
-                HStack(spacing: 1) {
-                    let lenses = state.capabilities.routes.filter { !$0.isMulti && $0.primary != .front }
-                    ForEach(lenses) { route in
-                        lensButton(route, factor: 1, title: state.capabilities.lensNames[route.primary] ?? route.primary.name)
-                        if route.primary == .main && state.capabilities.zoom.contains(2) && state.route == .rear {
-                            lensButton(route, factor: 2, title: state.capabilities.native2x ? "2×" : "2× D")
-                        }
-                    }
-                }.padding(3).background(Palette.panel, in: Capsule())
-            } else {
-                Text(state.route.label).font(.caption.weight(.medium)).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if !state.route.isMulti && state.capabilities.routes.contains(CameraRoute(primary: .front)) {
-                Button {
-                    model.engine?.select(route: state.route.primary == .front ? .rear : CameraRoute(primary: .front))
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera.fill").frame(width: 38, height: 42)
-                }.disabled(state.phase != .ready).accessibilityLabel("Alternar entre frontal e traseira")
-            }
-            cameraMenu
+        if state.route.primary == .front { return "Frontal" }
+        if state.controls.zoom > 1.01 {
+            return String(format: "%.1f×", state.controls.zoom)
         }
-        .frame(height: 42)
-        .minimumScaleFactor(0.65)
-    }
-
-    private func lensButton(_ route: CameraRoute, factor: Double, title: String) -> some View {
-        let active = state.route == route && abs(state.controls.zoom - factor) < 0.01
-        return Button {
-            if route == state.route { model.engine?.adjust(zoom: factor) }
-            else { model.engine?.select(route: route) }
-        } label: {
-            Text(title).font(.system(.caption, design: .rounded, weight: .semibold)).lineLimit(1)
-                .padding(.horizontal, 4).frame(minWidth: 31, minHeight: 33)
-                .foregroundStyle(active ? Palette.gold : Color.white)
-                .overlay { Capsule().stroke(active ? Palette.gold : .clear, lineWidth: 1.6) }
-        }
-        .disabled(!state.phase.takesInput || (state.phase != .ready && route != state.route))
-        .accessibilityLabel(factor == 2 ? (state.capabilities.native2x ? "2× recorte do sensor" : "2× zoom digital") : lensTitle(route.primary))
+        return state.capabilities.lensNames[state.route.primary] ?? "1×"
     }
 
     private var unavailable: some View {
         VStack(spacing: 20) {
             Spacer()
-            Image(systemName: "camera.fill").font(.system(size: 42)).foregroundStyle(Palette.mint)
+            Image(systemName: "camera.fill").font(.system(size: 42)).foregroundStyle(Palette.blue)
             Text("Câmara indisponível").font(.title2.bold())
             Text(state.message ?? "Confere o acesso à câmara e ao microfone.")
                 .multilineTextAlignment(.center).foregroundStyle(Palette.secondary)
@@ -243,7 +383,7 @@ struct CameraScreen: View {
                     openURL(url)
                 } else { model.resume() }
             }
-            .buttonStyle(.borderedProminent).tint(Palette.mint).foregroundStyle(.black)
+            .buttonStyle(.borderedProminent).tint(Palette.blue).foregroundStyle(.black)
             Button("Abrir vídeos locais") { model.openLibrary() }
                 .padding(8)
             Spacer()
@@ -252,186 +392,133 @@ struct CameraScreen: View {
         .frame(maxWidth: .infinity)
     }
 
-    @ViewBuilder private func liveStage(wide: Bool) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(statusColor).frame(width: 7, height: 7)
-                Text(state.phase.caption).font(.caption.weight(.semibold))
-                if state.part > 1 && state.phase.isBusy { Text("· Parte \(state.part)").font(.caption) }
-                Spacer(minLength: 0)
-                if state.phase.isBusy || wide {
-                    Text(state.elapsed.clockText)
-                        .font(.system(.subheadline, design: .monospaced, weight: .semibold))
-                        .monospacedDigit()
-                }
-                if !state.phase.isBusy && !wide {
-                    Text(state.followEnabled ? "Toca numa pessoa" : state.route.label)
-                        .font(.caption.monospacedDigit()).foregroundStyle(Palette.secondary)
-                }
-            }.lineLimit(1).minimumScaleFactor(0.8)
-            GeometryReader { box in
-                let w = box.size.width
-                let h = box.size.height
-                if model.inset {
-                    let isLandscape = wide != model.swapInset
-                    let main: VideoSide = isLandscape ? .horizontal : .vertical
-                    let other: VideoSide = isLandscape ? .vertical : .horizontal
-                    let ratio = isLandscape ? 16.0 / 9.0 : 9.0 / 16.0
-                    let mainW = max(1, min(w, h * ratio))
-                    let smallW = max(1, min(w * 0.44, h * 0.52 / ratio))
-                    ZStack(alignment: .bottomTrailing) {
-                        pane(main).frame(width: mainW, height: mainW / ratio)
-                            .frame(width: w, height: h)
-                        pane(other).frame(width: smallW, height: smallW * ratio)
-                            .overlay { RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.7), lineWidth: 1) }
-                            .shadow(color: .black.opacity(0.5), radius: 5)
-                            .overlay(alignment: .bottomTrailing) {
-                                Button { model.swapInset.toggle() } label: {
-                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                        .frame(width: 36, height: 36).background(.black.opacity(0.65), in: Circle())
-                                }.padding(5).accessibilityLabel("Trocar visores")
+    private func liveStage(topInset: CGFloat) -> some View {
+        GeometryReader { proxy in
+            let layout = PreviewLayout(size: proxy.size, layout: state.profile.layout, multi: state.route.isMulti,
+                                       frontFirst: state.route.primary == .front, floating: floating,
+                                       swapped: state.route.isMulti && model.swapInset, topInset: topInset)
+            ZStack(alignment: .topLeading) {
+                ForEach(VideoSide.allCases) { side in
+                    let frame = layout.rect(for: side)
+                    let over = floating && side != layout.main
+                    let shape = RoundedRectangle(cornerRadius: over ? (state.route.isMulti ? 25 : 6) : 0,
+                                                 style: .continuous)
+                    let fill = PreviewLayout.fillsBounds(frontBack: state.route.frontAndBack,
+                                                         inset: over, showWhole: model.fullFrames)
+                    Viewfinder(model: model, side: side, fill: fill)
+                        .frame(width: frame.width, height: frame.height)
+                        .clipShape(shape)
+                        .overlay {
+                            if over {
+                                shape.strokeBorder(.white.opacity(0.94), lineWidth: 1.8)
+                                    .shadow(color: .black.opacity(0.35), radius: 2)
+                                    .allowsHitTesting(false)
                             }
-                            .padding(6)
-                    }
-                } else if wide {
-                    let height = max(1, min(h, (w - 12) / (16 / 9.0 + 9 / 16.0)))
-                    HStack(spacing: 12) {
-                        pane(.horizontal).frame(width: height * 16 / 9, height: height)
-                        pane(.vertical).frame(width: height * 9 / 16, height: height)
-                    }.frame(width: w, height: h)
-                } else {
-                    let bottom = max(1, min(w * 9 / 16, (h - 10) * 0.40))
-                    let top = max(1, min(h - 10 - bottom, (w - 134) * 16 / 9))
-                    let sideSpace = max(1, (w - top * 9 / 16 - 12) / 2)
-                    VStack(spacing: 10) {
-                        HStack(spacing: 6) {
-                            if state.kind == .video && top > 115 {
-                                SoundColumn(state: state).frame(width: sideSpace, height: top * 0.78)
-                            } else { Color.clear.frame(width: sideSpace) }
-                            pane(.vertical).frame(width: top * 9 / 16, height: top)
-                            if top > 147 {
-                                SceneColumn(state: state).frame(width: sideSpace, height: top)
-                            } else { Color.clear.frame(width: sideSpace) }
-                        }.frame(height: top)
-                        pane(.horizontal).frame(width: bottom * 16 / 9, height: bottom)
-                    }.frame(width: w, height: h)
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if over && !state.route.isMulti {
+                                Text(state.profile.layout[side].ratio)
+                                    .font(.caption.bold()).shadow(color: .black, radius: 3)
+                                    .padding(9).allowsHitTesting(false)
+                            }
+                        }
+                        .position(x: frame.midX, y: frame.midY)
+                        .zIndex(side == layout.main ? 0 : 1)
                 }
             }
-            if wide || model.inset || state.phase.isBusy {
-                HStack(spacing: 12) {
-                    if state.kind == .video && (wide || model.inset) { Meter(state: state).frame(maxWidth: 90) }
-                    Label(state.conditions.caption, systemImage: "thermometer.medium")
-                    if let space = state.conditions.availableBytes {
-                        Label(ByteCountFormatter.string(fromByteCount: space, countStyle: .file), systemImage: "internaldrive")
-                    }
-                    if state.phase.isBusy && state.kind == .video {
-                        Text(String(format: "%.1f/%.1f", state.horizontalFPS, state.verticalFPS))
-                    }
-                }.lineLimit(1).font(.caption2.monospacedDigit()).foregroundStyle(Palette.secondary)
-                    .minimumScaleFactor(0.65)
-            }
-            if state.losses > 0 && state.phase.isBusy {
-                Text("\(state.losses) perdas · \(state.lossDetail ?? "")").font(.caption2.monospacedDigit())
-                    .lineLimit(1).minimumScaleFactor(0.65).foregroundStyle(Palette.gold)
-            }
-            if let message = state.message ?? state.readiness {
-                Button { model.engine?.dismissMessage() } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle").foregroundStyle(Palette.gold)
-                        Text(message)
-                            .font(.footnote.weight(.medium))
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(3).minimumScaleFactor(0.8)
-                        Spacer(minLength: 0)
-                        if state.message != nil { Image(systemName: "xmark").font(.caption) }
-                    }
-                    .padding(10)
-                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: 14))
-                }.disabled(state.message == nil)
-            } else if wide, let scaled = state.scaledSide {
-                Text("\(scaled.label) ampliado · \(state.profile.label) FPS")
-                    .font(.caption).foregroundStyle(Palette.gold)
-            }
+            .background(Color.white.opacity(0.7))
+            .clipped()
         }
     }
 
-    private var statusColor: Color {
-        switch state.phase {
-        case .recording: return Palette.recording
-        case .ready: return state.canStart ? Palette.mint : Palette.gold
-        default: return Palette.gold
+    @ViewBuilder private var warnings: some View {
+        if state.phase == .ready && state.blackPreview && state.videoReady && state.conditions.load < .serious {
+            Button { model.engine?.restartBlackPreview() } label: {
+                Label("Imagem preta. Confira a lente e a luz. Toque para reiniciar a câmera.",
+                      systemImage: "arrow.clockwise")
+                    .font(.footnote.weight(.medium)).padding(10)
+                    .background(Palette.panel.opacity(0.93), in: RoundedRectangle(cornerRadius: 16))
+            }
+            .accessibilityIdentifier("restartBlackPreview")
+        } else if let message = state.recoveryMessage ?? state.message ?? state.readiness {
+            Button { model.engine?.dismissMessage() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                    Text(message).multilineTextAlignment(.leading).lineLimit(3).minimumScaleFactor(0.76)
+                    if state.message != nil && state.recoveryMessage == nil { Image(systemName: "xmark") }
+                }
+                .font(.footnote.weight(.medium)).padding(10)
+                .background(Palette.panel.opacity(0.93), in: RoundedRectangle(cornerRadius: 16))
+            }.disabled(state.message == nil || state.recoveryMessage != nil)
         }
-    }
-
-    private func pane(_ side: VideoSide) -> some View {
-        Viewfinder(model: model, side: side)
-    }
-
-    private func modeButton(_ kind: CaptureKind) -> some View {
-        Button {
-            if kind != state.kind { model.engine?.select(kind: kind) }
-        } label: {
-            VStack(spacing: 6) {
-                Text(kind.rawValue.uppercased())
-                    .font(.system(.subheadline, design: .rounded, weight: .bold))
-                    .foregroundStyle(state.kind == kind ? Palette.gold : Palette.secondary)
-                Capsule().fill(state.kind == kind ? Palette.gold : .clear).frame(width: 40, height: 3)
-            }.frame(width: 74, height: 52)
+        if state.losses > 0 && state.phase.isBusy {
+            Text("\(state.losses) perdas · \(state.lossDetail ?? "")").font(.caption2.monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.65).padding(8).background(.black.opacity(0.72), in: Capsule())
         }
-        .accessibilityAddTraits(state.kind == kind ? .isSelected : [])
-        .allowsHitTesting(kind != state.kind)
-        .disabled(state.phase != .ready)
     }
 
     private func dock(vertical: Bool) -> some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
         return layout {
             Spacer(minLength: 0)
             if state.phase.canStop {
                 let paused = state.phase == .paused
                 Button { model.engine?.togglePause() } label: {
-                    dockIcon(paused ? "play.fill" : "pause.fill", caption: paused ? "Retomar" : "Pausa")
+                    glassIcon(paused ? "play.fill" : "pause.fill")
                 }.disabled((state.phase != .recording && !paused) || state.timelapse != nil)
-            } else { modeButton(.video) }
-            Spacer(minLength: 0)
-            RecordButton(state: state) {
-                tuning = false
-                model.toggleRecording()
+                    .accessibilityIdentifier("pauseResume")
+                    .accessibilityLabel(paused ? "Retomar os dois vídeos" : "Pausar os dois vídeos")
+            } else {
+                Button { model.openLibrary() } label: {
+                    CameraMark().overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "photo.on.rectangle").font(.caption2.bold())
+                            .padding(4).background(.black.opacity(0.65), in: Circle()).offset(x: 4, y: 4)
+                    }.frame(width: 44, height: 44)
+                }.disabled(state.phase.isBusy || state.phase == .configuring)
+                    .accessibilityIdentifier("library").accessibilityLabel("Biblioteca")
             }
             Spacer(minLength: 0)
-            if state.phase.canStop {
+            RecordButton(state: state, motion: motion) {
+                tuning = false
+                let preview = UpscaleConsent(profile: state.profile, enlarged: state.enlargedOutputs)
+                if state.phase == .ready && state.kind == .video && !preview.sides.isEmpty {
+                    confirmUpscale = preview
+                } else { model.toggleRecording() }
+            }
+            Spacer(minLength: 0)
+            if state.route.isMulti {
+                Button {
+                    withAnimation(motion) { model.swapInset.toggle() }
+                } label: { glassIcon("arrow.triangle.2.circlepath") }
+                    .accessibilityLabel("Inverter posição dos visores")
+            } else if state.phase.canStop {
                 Button { model.zebra.toggle() } label: {
-                    dockIcon("circle.lefthalf.filled", caption: "Zebra")
-                        .foregroundStyle(model.zebra ? Palette.gold : .white)
-                }
-                .disabled(state.conditions.load >= .serious)
-                .accessibilityLabel("Zebra de exposição")
-                .accessibilityValue(model.zebra ? "Ativa" : "Inativa")
-            } else { modeButton(.photo) }
+                    glassIcon("circle.lefthalf.filled").foregroundStyle(model.zebra ? Palette.blue : .white)
+                }.disabled(state.conditions.load >= .serious).accessibilityLabel("Zebra de exposição")
+            } else {
+                let target = state.route.primary == .front ? CameraRoute.rear : CameraRoute(primary: .front)
+                Button { model.engine?.select(route: target) } label: { glassIcon("arrow.triangle.2.circlepath") }
+                    .disabled(state.phase != .ready || !state.capabilities.routes.contains(target))
+                    .accessibilityLabel("Alternar entre frontal e traseira")
+            }
             Spacer(minLength: 0)
         }
         .frame(width: vertical ? 80 : nil, height: vertical ? nil : 80)
-    }
-
-    private func dockIcon(_ symbol: String, caption: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 21, weight: .medium))
-            Text(caption).font(.caption2.weight(.medium)).foregroundStyle(Palette.secondary)
-        }
-        .frame(width: 70, height: 60)
-        .contentShape(Rectangle())
     }
 }
 
 private struct RecordButton: View {
     let state: CameraState
+    let motion: Animation?
     let action: () -> Void
     var body: some View {
         let stop = state.phase.canStop
         let enabled = stop || state.canStart
         Button(action: action) {
             ZStack {
-                Circle().stroke(Color.white, lineWidth: 3).frame(width: 72, height: 72)
+                Circle().fill(.black.opacity(0.15)).frame(width: 72, height: 72)
+                Circle().stroke(state.phase == .paused ? Palette.lilac : Color.white, lineWidth: 3)
+                    .frame(width: 72, height: 72)
                 if !stop && state.phase.isBusy {
                     ProgressView().tint(.white)
                 } else {
@@ -441,7 +528,8 @@ private struct RecordButton: View {
                 }
             }
             .frame(width: 80, height: 80)
-            .animation(.easeOut(duration: 0.16), value: stop)
+            .animation(motion, value: state.phase)
+            .animation(motion, value: state.kind)
         }
         .disabled(!enabled).opacity(enabled ? 1 : 0.55)
         .accessibilityIdentifier("record")
@@ -457,10 +545,13 @@ private struct OutputSettings: View {
 
     init(model: CameraModel) {
         self.model = model
-        _draft = State(initialValue: model.state.profile)
+        _draft = State(initialValue: model.state.recoveryMessage == nil ? model.state.profile : model.state.requestedVideo)
     }
 
     private var video: Bool { model.state.kind == .video }
+    private var unchanged: Bool {
+        draft == model.state.profile || (model.state.recoveryMessage != nil && draft == model.state.requestedVideo)
+    }
     private var choices: [CaptureProfile] {
         let caps = model.state.capabilities
         return caps.profiles + caps.alternateColorProfiles
@@ -472,7 +563,8 @@ private struct OutputSettings: View {
     /// The fixed ProRes profiles hide the per-framing pickers.
     private var fixed: Bool { draft.quality.proRes }
     private var safeDefault: CaptureProfile? {
-        choices.contains(.mixed30) ? .mixed30 : choices.first(where: { !$0.tenBit && $0.quality == .standard })
+        let hd = CaptureProfile.hd30.withLayout(model.state.profile.layout)
+        return choices.contains(hd) ? hd : choices.first(where: { !$0.tenBit && $0.quality == .standard })
     }
 
     private func field(_ side: VideoSide) -> some View {
@@ -504,13 +596,33 @@ private struct OutputSettings: View {
                 }.pickerStyle(.segmented)
             }
         } header: {
-            Text("\(side.label)  ·  \(side.ratio)").foregroundStyle(side == .horizontal ? Palette.gold : Palette.mint)
+            Text(model.state.route.isMulti ? model.state.route.outputName(side, profile: draft) : "\(side.label)  ·  \(side.ratio)").foregroundStyle(side == .horizontal ? Palette.lilac : Palette.blue)
         }
     }
 
-    private var presets: [CaptureProfile] {
-        [30, 50, 60].map { CaptureProfile(.uhd, $0, .hd, $0, quality: draft.quality, log: draft.log, hdr: draft.hdr) }
-            .filter { choices.contains($0) }
+    private let lastChoice = VideoPreference.read()
+
+    private var quickProfiles: some View {
+        let options = VideoPreference.shortcuts(available: choices, layout: model.state.profile.layout,
+                                                rotation: model.state.conditions.rotation)
+        return Section("Gravação rápida") {
+            ForEach(options) { profile in
+                let axis: VideoSide = profile.horizontal.resolution == .uhd ? .horizontal : .vertical
+                let title = profile.isUHD
+                    ? "4K \(model.state.route.outputName(axis, profile: profile)) + 1080p · 30 fps"
+                    : (profile.fps == 30 ? "1080p · 30 fps  (padrão)" : "1080p · 60 fps")
+                Button { draft = profile } label: {
+                    HStack {
+                        Text(title)
+                        Spacer()
+                        if draft == profile { Image(systemName: "checkmark") }
+                    }.contentShape(Rectangle())
+                }.accessibilityAddTraits(draft == profile ? .isSelected : [])
+            }
+            if !model.state.route.isMulti && choices.contains(lastChoice) && !options.contains(lastChoice) {
+                Button("Última seleção · " + lastChoice.label) { draft = lastChoice }
+            }
+        }
     }
 
     private var palSwitch: CaptureProfile? {
@@ -520,9 +632,58 @@ private struct OutputSettings: View {
         return other.first(where: { $0.fps == rate }) ?? other.first
     }
 
+    private var dualProResSection: some View {
+        let options = choices.filter { $0.dualProRes }
+        let rotation = model.state.conditions.rotation
+        let formats: [EncodingQuality] = [.proResLT, .proResHQ]
+        return Section {
+            Toggle("ProRes 422 · 4K + 1080p · 30 FPS", isOn: Binding(get: { draft.dualProRes }, set: { enabled in
+                if enabled {
+                    let aligned = CaptureProfile.alignedProRes(rotation, quality: .proResLT)
+                    if let first = options.first { draft = options.contains(aligned) ? aligned : first }
+                } else if let safe = safeDefault { draft = safe }
+            }))
+            if draft.dualProRes {
+                Picker("Compressão", selection: Binding(get: { draft.quality }, set: { quality in
+                    var candidate = draft
+                    candidate.quality = quality
+                    if options.contains(candidate) { draft = candidate }
+                })) {
+                    ForEach(formats.filter { q in
+                        options.contains { $0.quality == q && $0.horizontal == draft.horizontal }
+                    }) { q in Text(q == .proResLT ? "LT · duração" : "HQ · detalhe").tag(q) }
+                }.pickerStyle(.segmented)
+                Picker("Saída em 4K", selection: $draft) {
+                    ForEach(options.filter { $0.quality == draft.quality }) { option in
+                        Text(option.horizontal.resolution == .uhd ? "Horizontal" : "Vertical").tag(option)
+                    }
+                }.pickerStyle(.segmented)
+                Text(model.state.capabilities.sensorSummary)
+                if draft != CaptureProfile.alignedProRes(rotation, quality: draft.quality) {
+                    Text("Para evitar ampliação, gira o iPhone ou troca a saída 4K. Usa recorte 1×.").foregroundStyle(Palette.lilac)
+                }
+            }
+        } footer: {
+            Text("LT usa cerca de 3,8 GB/min e HQ cerca de 8,3 GB/min para o par. A cópia para Fotos pode duplicar o espaço. Fonte SDR de 8 bits.")
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                if video {
+                    quickProfiles
+                    Section {
+                        Button {
+                            model.calibrationRequested = true
+                            dismiss()
+                        } label: {
+                            Label("Calibrar 1080p · 30 e 60 FPS", systemImage: "gauge.with.dots.needle.67percent")
+                        }.disabled(model.state.phase != .ready || !unchanged)
+                    } footer: {
+                        Text(unchanged ? "Principal ou traseira + frontal. Consulte os resultados deste iPhone." : "Aplique ou descarte as alterações antes de calibrar.")
+                    }
+                }
                 if video && choices.contains(.mixedPro) {
                     Section {
                         Toggle("60 FPS · vertical ProRes LT", isOn: Binding(get: { draft == .mixedPro }, set: { enabled in
@@ -532,27 +693,8 @@ private struct OutputSettings: View {
                         Text("Horizontal 4K HEVC e vertical 1080p ProRes 422 LT. Cerca de 2 GB/min para o par na app. A cópia para Fotos pode duplicar o espaço. A fonte SDR mantém o detalhe de 8 bits.")
                     }
                 }
-                if video && choices.contains(.proRes4K) {
-                    Section {
-                        Toggle("ProRes 422 HQ · 4K", isOn: Binding(get: { draft == .proRes4K }, set: { enabled in
-                            if enabled { draft = .proRes4K } else if let safe = safeDefault { draft = safe }
-                        }))
-                    } footer: {
-                        Text("Horizontal 4K e vertical 1080p em ProRes 422 HQ a 30 FPS. Cerca de 8 GB/min para o par na app e outro tanto na cópia para Fotos. Fonte SDR de 8 bits.")
-                    }
-                }
-                if video && !presets.isEmpty && !fixed {
-                    Section("Atalhos · 4K horizontal + 1080p vertical") {
-                        HStack(spacing: 10) {
-                            ForEach(presets) { p in
-                                Button("\(p.fps) FPS") { draft = p }
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .foregroundStyle(draft == p ? Color.black : Color.white)
-                                    .background(draft == p ? Palette.mint : Color.white.opacity(0.09), in: Capsule())
-                            }
-                        }.buttonStyle(.plain)
-                    }
+                if video && choices.contains(where: { $0.dualProRes }) {
+                    dualProResSection
                 }
                 if !fixed {
                     field(.horizontal)
@@ -560,8 +702,9 @@ private struct OutputSettings: View {
                 }
                 if video && fixed {
                     Section("Perfil de grande volume") {
-                        LabeledContent("Horizontal", value: "3840 × 2160 · \(draft.horizontal.fps) FPS")
-                        LabeledContent("Vertical", value: "1080 × 1920 · \(draft.vertical.fps) FPS")
+                        Text("Toca em Aplicar para confirmar o perfil antes de gravar.")
+                        LabeledContent("Horizontal", value: "\(draft.horizontal.resolution.width) × \(draft.horizontal.resolution.height) · \(draft.horizontal.fps) FPS")
+                        LabeledContent("Vertical", value: "\(draft.vertical.resolution.height) × \(draft.vertical.resolution.width) · \(draft.vertical.fps) FPS")
                         Text("A gravação continua num perfil mais leve se a pressão ou as perdas aumentarem.")
                             .font(.footnote)
                     }
@@ -615,12 +758,12 @@ private struct OutputSettings: View {
                         if !draft.tenBit && !model.state.capabilities.unstableProfiles.isEmpty {
                             Text("Desempenho insuficiente nas medições deste iPhone. Perfis SDR retirados")
                             ForEach(model.state.capabilities.unstableProfiles, id: \.self) { name in
-                                Text(name).font(.footnote).foregroundStyle(Palette.gold)
+                                Text(name).font(.footnote).foregroundStyle(Palette.lilac)
                             }
                         }
                         if draft.horizontal.resolution == .uhd && draft.vertical.resolution == .uhd {
                             Text("Duas saídas 4K exigem mais do iPhone. Experimenta 4K + 1080p para 50 ou 60 FPS.")
-                                .foregroundStyle(Palette.gold)
+                                .foregroundStyle(Palette.lilac)
                         }
                     }.font(.footnote)
                 } else {
@@ -634,11 +777,14 @@ private struct OutputSettings: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancelar") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Aplicar") {
-                        if draft != model.state.profile { model.engine?.select(profile: draft) }
+                        if draft != model.state.profile || (video && draft != model.state.requestedVideo) {
+                            model.engine?.select(profile: draft)
+                        }
                         dismiss()
                     }.disabled(!choices.contains(draft) || model.state.phase != .ready)
                 }
             }
-        }.tint(Palette.mint)
+        }.tint(Palette.blue)
+        .interactiveDismissDisabled(draft != model.state.profile)
     }
 }
